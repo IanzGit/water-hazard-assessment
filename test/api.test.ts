@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createDataAccessReader } from '../src/services/roof-water-warning/monitoring-data.ts'
+import { createDataAccessReader } from '../src/services/roof-water-warning/dynamic-assessment.ts'
 
 function readerFixture(total = 193, complete = true) {
   const rows = Array.from({ length: total }, (_, index) => ({ UnitId: 10002, PointId: index + 1 }))
@@ -37,7 +37,7 @@ function readerFixture(total = 193, complete = true) {
   const exec: any = {
     name: 'analyze_roof_water_warning', callId: 'call-1', agent: {}, signal: new AbortController().signal,
   }
-  return { reader: createDataAccessReader(ctx, exec, 'root-1'), calls, rows }
+  return { reader: createDataAccessReader(ctx, exec, 'root-1', exec.name), calls, rows }
 }
 
 const request = {

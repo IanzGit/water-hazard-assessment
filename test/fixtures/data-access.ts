@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createDataRuntime } from '../../../control-platform-access/src/services/data.mjs'
 import { createQueryCatalog } from '../../../control-platform-access/src/integration/webapi/catalog.mjs'
-import { WaterHazardAPIError, waterHazardDataError, type WaterHazardReadRequest } from '../../src/services/roof-water-warning/monitoring-data.ts'
+import { WaterHazardAPIError, waterHazardDataError, type WaterHazardReadRequest } from '../../src/services/roof-water-warning/dynamic-assessment.ts'
 process.env.QUERY_DOMAINS_FILE = fileURLToPath(new URL('../../../query/answers/domains.yaml', import.meta.url))
 
 /** 测试仍使用原上游夹具，但执行真实 data-access 动作、快照和导出契约。 */

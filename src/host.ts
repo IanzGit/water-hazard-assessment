@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { resourceAccess } from '@dsh-industry/analysis-runtime'
-import { roofMapsRoute, type RoofMapsData } from './services/roof-water-warning/map-protocol.ts'
+import { roofMapsRoute } from './services/roof-water-warning/config.ts'
+import type { RoofMapsData } from './services/roof-water-warning/index.ts'
 
 export type Owner = {
   appId: string

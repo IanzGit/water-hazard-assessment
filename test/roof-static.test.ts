@@ -3,10 +3,12 @@ import assert from 'node:assert/strict'
 import { unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { staticConfig, staticFiles } from '../src/services/roof-water-warning/config.ts'
-import { analyzeStaticRisk, calculateStaticRisk, advanceAt, ascendingLevel, calculateFractureHeight, channelLevel, interpolateThickness, calculateHazardIndex } from '../src/services/roof-water-warning/static-assessment.ts'
-import { bounds, contains, gridCells, gridLayout, polygonArea } from '../src/services/roof-water-warning/geometry.ts'
-import { createRichnessModel } from '../src/services/roof-water-warning/richness-interpolation.ts'
-import { serializeRoofMaps } from '../src/services/roof-water-warning/delivery.ts'
+import {
+  analyzeStaticRisk, calculateMiningProgress, calculateAscendingRiskLevel, calculateFractureHeight,
+  calculateWaterChannelRiskLevel, interpolateThickness, calculateHazardIndex, bounds, contains,
+  gridCells, gridLayout, polygonArea, createWaterRichnessInterpolationModel,
+} from '../src/services/roof-water-warning/static-assessment.ts'
+import { serializeRoofMaps } from '../src/services/roof-water-warning/index.ts'
 import { csvFixture, easting, face, facesCsv, fixtureSamples, mine, thicknessFile } from './fixtures/static-csv.ts'
 
 const signal = () => new AbortController().signal
@@ -41,19 +43,19 @@ test('经验公式的分段端点、裂采比控制、方案 A 及几何判定',
 
 test('旧富水性区间、余量边界与危险性分档', () => {
   const { richness, channel, hazard } = staticConfig.levels
-  assert.deepEqual([0.00964, 0.0906, 0.1112, 0.1319, 0.1526, 0.248].map(q => ascendingLevel(q, richness)), [1, 2, 3, 4, 5, 5])
-  assert.deepEqual([15, 14.999, 10, 9.999, 5, 4.999, 0, -0.001].map(delta => channelLevel(1, delta, channel)), [1, 2, 2, 3, 3, 4, 4, 5])
-  assert.equal(channelLevel(0, 0, channel), 5)
-  assert.deepEqual([1, 1.3999, 1.4, 2.4, 3.4, 4.4, 5].map(r => ascendingLevel(r, hazard)), [1, 1, 2, 3, 4, 5, 5])
+  assert.deepEqual([0.00964, 0.0906, 0.1112, 0.1319, 0.1526, 0.248].map(q => calculateAscendingRiskLevel(q, richness)), [1, 2, 3, 4, 5, 5])
+  assert.deepEqual([15, 14.999, 10, 9.999, 5, 4.999, 0, -0.001].map(delta => calculateWaterChannelRiskLevel(1, delta, channel)), [1, 2, 2, 3, 3, 4, 4, 5])
+  assert.equal(calculateWaterChannelRiskLevel(0, 0, channel), 5)
+  assert.deepEqual([1, 1.3999, 1.4, 2.4, 3.4, 4.4, 5].map(r => calculateAscendingRiskLevel(r, hazard)), [1, 1, 2, 3, 4, 5, 5])
   assert.equal(calculateHazardIndex(2, 1, params.weights), 1.4)
-  assert.equal(ascendingLevel(calculateHazardIndex(1, 5, params.weights), hazard), 4)
+  assert.equal(calculateAscendingRiskLevel(calculateHazardIndex(1, 5, params.weights), hazard), 4)
 })
 
 test('横坐标换算、一维插值和资料覆盖范围', () => {
   const advance = params.advance!
-  assert.equal(advanceAt([easting, 4_200_000], advance), 0)
-  assert.equal(advanceAt([easting - 1660, 4_190_000], advance), 1660)
-  assert.equal(advanceAt([easting - 1660, 4_191_000], advance), 1660)
+  assert.equal(calculateMiningProgress([easting, 4_200_000], advance), 0)
+  assert.equal(calculateMiningProgress([easting - 1660, 4_190_000], advance), 1660)
+  assert.equal(calculateMiningProgress([easting - 1660, 4_191_000], advance), 1660)
   const samples = [{ progress: 0, thickness: 2, easting }, { progress: 100, thickness: 4, easting: easting - 100 }]
   for (const p of [-0.01, 100.01]) assert.equal(interpolateThickness(samples, p), undefined)
   assert.deepEqual([0, 25, 100].map(p => interpolateThickness(samples, p)), [2, 2.5, 4])
@@ -80,7 +82,7 @@ test('完整离线三图、样点坐标转换、同格加权和裁剪面积', as
   assert.equal(channel.grid.step[0], 10)
   assert.deepEqual(channel.grid, hazard.grid)
   assert.deepEqual(channel.calculationBoundary, skewed)
-  const model = createRichnessModel(data.samples, staticConfig.interpolation)
+  const model = createWaterRichnessInterpolationModel(data.samples, staticConfig.interpolation)
   for (const [i, c] of channel.cells.entries()) {
     const h = hazard.cells[i]
     assert.deepEqual(h.at, c.at)
@@ -150,7 +152,7 @@ test('缺失边界和重复样点明确部分交付，新增工作面仅需配�
 
 test('异常模型报告 IDW 回退，静态计算支持在途取消', async t => {
   const points = [0, 1, 2].map(x => ({ x, y: 0, value: x + 1 }))
-  const model = createRichnessModel(points, staticConfig.interpolation)
+  const model = createWaterRichnessInterpolationModel(points, staticConfig.interpolation)
   assert.equal(model.method, '反距离加权')
   assert.match(model.fallback!, /共线/)
   assert.equal(model.predict([1, 0]).value, 2)
@@ -163,7 +165,7 @@ test('异常模型报告 IDW 回退，静态计算支持在途取消', async t =
 
 
 test('普通业务数据可直接计算三图，明确保护对象、回退原因和未分级面积', async () => {
-  const result = await calculateStaticRisk('I040206', {
+  const result = await analyzeStaticRisk('I040206', {
     mine: mine.map(([x, y]) => [x, y]),
     workfaces: { valid: [{ id: 'I040206', boundary: face.map(([x, y]) => [x, y]) }], invalid: new Map() },
     samples: [0, 1, 2].map(i => ({ id: String(i), x: easting - i * 10, y: 4_200_000, value: 0.1 + i * 0.01 })),

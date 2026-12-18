@@ -1,6 +1,5 @@
-import { ROOF_MONITORING_SITE as site, type MonitoringPointConfig } from '../../src/services/roof-water-warning/config.ts'
-import { clock, dayLabel, DAY, HOUR } from '../../src/services/roof-water-warning/monitoring-data.ts'
-import { createMonitoringData, dateValue, type ApiRow } from '../../src/services/roof-water-warning/monitoring-data.ts'
+import { monitoringSite as site, type MonitoringPointConfig } from '../../src/services/roof-water-warning/config.ts'
+import { clock, formatBeijingDate, DAY, HOUR, dateValue, type WaterHazardRead, type ApiRow } from '../../src/services/roof-water-warning/dynamic-assessment.ts'
 import { fixtureDataAccess, fixtureReader } from './data-access.ts'
 
 type Request = { path: string; form: URLSearchParams }
@@ -17,7 +16,7 @@ export function mockBusiness(handler: (request: Request) => unknown | Promise<un
     return data instanceof Response ? data : Response.json({ IsSuccess: true, Data: data })
   }
   const dataAccess = fixtureDataAccess(fetcher)
-  return { api: createMonitoringData(request => fixtureReader(dataAccess, request)), requests, fetcher }
+  return { api: ((request) => fixtureReader(dataAccess, request)) satisfies WaterHazardRead, requests, fetcher }
 }
 
 export const dataTable = (rows: ApiRow[], total = rows.length) =>
@@ -51,7 +50,7 @@ function samples(point: MonitoringPointConfig, hourly: boolean, begin: string, e
   }
   if (point.pointId === 18415642) return []
   const value = daysAgo === 0 ? 99.6 : daysAgo % 2 === 0 ? 100 : 100.1
-  return [{ ...binding, ValueTime: `${dayLabel(date)} 00:45:01`, Value: value, ValueValid: 1 }]
+  return [{ ...binding, ValueTime: `${formatBeijingDate(date)} 00:45:01`, Value: value, ValueValid: 1 }]
     .filter(row => row.ValueTime >= begin && row.ValueTime < end)
 }
 

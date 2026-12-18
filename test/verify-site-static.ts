@@ -1,10 +1,9 @@
 /** 默认复验插件内 data/ 的现场 CSV，也可传入构建产物目录；不输出坐标或原始数据。 */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { serializeRoofMaps } from '../src/services/roof-water-warning/delivery.ts'
+import { serializeRoofMaps } from '../src/services/roof-water-warning/index.ts'
 import { resolve } from 'node:path'
-import { analyzeStaticRisk, advanceAt } from '../src/services/roof-water-warning/static-assessment.ts'
-import { polygonArea } from '../src/services/roof-water-warning/geometry.ts'
+import { analyzeStaticRisk, calculateMiningProgress, polygonArea } from '../src/services/roof-water-warning/static-assessment.ts'
 import { staticConfig, staticSourceFolder } from '../src/services/roof-water-warning/config.ts'
 
 const source = process.argv[2] ?? process.env.WATER_HAZARD_STATIC_DATA_DIR ?? resolve(import.meta.dirname, '..', staticSourceFolder)
@@ -17,7 +16,7 @@ const close = (actual: unknown, value: number, epsilon = 1e-8) =>
 for (const row of samples) {
   const progress = Number(row['回采进尺(m)'])
   const m = Number(row['煤厚(m)'])
-  close(advanceAt([Number(row['原表横坐标Y(m)']), 0], staticConfig.workfaces.I040206.advance!), progress)
+  close(calculateMiningProgress([Number(row['原表横坐标Y(m)']), 0], staticConfig.workfaces.I040206.advance!), progress)
   const empirical = m < 3 ? 20 * Math.sqrt(m) + 10 : 20 * m + 10
   const ratio = 19.04 * m
   const control = Math.max(empirical, ratio)

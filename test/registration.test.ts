@@ -10,7 +10,7 @@ import { commonCapabilities } from '../../../application/common.ts'
 import { runtimeFixture } from './fixtures/runtime.ts'
 import { fixtureNow, roofMonitoringFixture, sampleDay } from './fixtures/water-hazard.ts'
 import { csvFixture } from './fixtures/static-csv.ts'
-import type { RoofMapsData } from '../src/services/roof-water-warning/map-protocol.ts'
+import type { RoofMapsData } from '../src/services/roof-water-warning/index.ts'
 
 const roofTool = tools.analyzeRoofWaterWarning.capability.name
 const roofArgs = { workface: 'I040206' }
@@ -116,6 +116,7 @@ test('动态数据授权失败或日期无效时仍交付静态图，静态专�
   const denied = await fixture.call(roofTool, roofArgs)
   assert.ok(denied.roofMaps)
   assert.match(denied.answer, /动态监测失败/)
+  assert.match(denied.answer, /综合预警未执行/)
   assert.equal(denied.tables.some((table: any) => table.title === '监测动态指标状态表'), false)
   fixture.revoked.delete('mcp__control-platform__geology')
   const badDates = await fixture.call(roofTool, { ...roofArgs, start_time: 'bad', end_time: sampleDay })
@@ -136,6 +137,12 @@ test('I040206 同时交付静态图、红柳全矿监测评分及制品来源', 
   assert.ok(value.roofMaps)
   assert.match(value.answer, /有8个测点取得单项等级/)
   assert.match(value.answer, /全矿动态监测/)
+  // 即使存在红色动态预警和静态分区，也不能自行推导综合等级。
+  assert.match(value.answer, /综合预警未执行。实施方案未提供静态分区与动态指标的综合判定规则/)
+  const stages = await fixture.readRows(value.tables.find((table: any) => table.title === '分析阶段状态'))
+  assert.deepEqual(stages.find((row: any) => row.阶段 === '综合预警'), {
+    阶段: '综合预警', 状态: '未执行', 原因: '实施方案未提供静态分区与动态指标的综合判定规则',
+  })
   const ref = value.tables.find((table: any) => table.title === '监测动态指标状态表')
   assert.equal((await fixture.readRows(ref)).length, 10)
   const artifact = await fixture.artifacts.get('root-1', ref.artifact_id)

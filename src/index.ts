@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import type { PluginDefinition } from '../../../shared/plugin-contract.ts'
-import { roofMapsRoute } from './services/roof-water-warning/map-protocol.ts'
+import { roofMapsRoute } from './services/roof-water-warning/config.ts'
 import { roofWaterWarningTool } from './tools/analyze-roof-water-warning.ts'
 
 export { apply as applyAgent } from './agent.ts'

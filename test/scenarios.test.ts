@@ -27,6 +27,8 @@ test('红柳矿井动态评分明确区分全矿、独立观测孔、旧读数�
   assert.equal(at(result, 18415652).预警等级, null)
   assert.match(String(at(result, 18415652).说明), /口径待现场确认/)
   assert.match(String(at(result, 18415652).读数状态), /早于当前日/)
+  assert.equal(result.assessments.find(item => item.point.metric === 'inflow')?.days[0].status, 'rated')
+  assert.equal(result.assessments.find(item => item.point.pointId === 18415642)?.days[0].status, 'unavailable')
   assert.equal(fixture.requests.filter(request => request.path.endsWith('/GetPointRealData2')).length, 1)
 })
 
@@ -36,6 +38,7 @@ test('已知区间雨量达到红色阈值时交付候选等级', async () => {
   assert.equal(rain.计算值, 120)
   assert.match(String(rain.预警等级), /红色.*持续性待确认/)
   assert.equal(rain.完整判定日数, 0)
+  assert.equal(result.assessments.find(item => item.point.metric === 'rainfall')?.days[0].status, 'candidate')
   assert.equal(result.ratedCount, 8)
 })
 
@@ -63,6 +66,7 @@ test('当前日排水量只交付已达到的最低等级，缺一小时的历�
   const ongoing = await run(roofMonitoringFixture(), { now: Date.parse(`${sampleDay}T10:15:00+08:00`) })
   assert.match(String(at(ongoing, 18415654).预警等级), /至少蓝色/)
   assert.equal(at(ongoing, 18415654).完整判定日数, 0)
+  assert.equal(ongoing.assessments.find(item => item.point.metric === 'drainage')?.days[0].status, 'minimum')
   const incomplete = await run(roofMonitoringFixture(({ path, form }, rows) => {
     if (path.includes('/Dev_HisStaRecord/') && form.get('pointIds') === '18415654') return dataTable(rows.slice(0, 8))
   }))

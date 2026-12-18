@@ -1,40 +1,110 @@
 import { isAbsolute, join } from 'node:path'
+import type { DownloadRef } from '@dsh-industry/analysis-runtime/contracts/downloads'
+import type { Artifact } from '@dsh-industry/analysis-runtime/runtime/artifacts'
 import type { Execution } from '../../../../../shared/plugin-contract.ts'
 import { authorizeTool } from '../../../../../shared/runtime/authorization.ts'
-import { staticDataFolder, ROOF_MONITORING_SITE } from './config.ts'
-import { analyzeStaticRisk } from './static-assessment.ts'
-import { analyzeDynamicWarnings, type DynamicStageResult } from './dynamic-assessment.ts'
-import { openDynamicData } from './monitoring-data.ts'
-import { deliverAssessment, type DynamicAssessmentDelivery, type RoofWarningDelivery, type RoofWarningResult } from './delivery.ts'
-import type { Stage } from './assessment-result.ts'
+import type { Owner, RoofMapsStore } from '../../host.ts'
+import { staticDataFolder, monitoringSite, type Stage, type Table, type Bounds, type XY,
+  type GridLayout, type MapKind, type ZoneLevel, type GeometryJudgment } from './config.ts'
+import { analyzeStaticRisk, type StaticMaps } from './static-assessment.ts'
+import { analyzeDynamicWarnings, createDataAccessReader, type DynamicAssessmentResult, type Period } from './dynamic-assessment.ts'
+import { assessComprehensiveWarning } from './comprehensive-assessment.ts'
+
+// ============================================================
+// 一、业务入口参数、最终结果和图件协议
+// ============================================================
 
 export type RoofWarningSettings = { appId: string; pluginRoot: string; staticDataDir?: string }
 export type RoofWarningArgs = { workface: string; start_time?: string; end_time?: string; static_only?: boolean }
-export type { RoofWarningResult } from './delivery.ts'
-
-function dynamicStatus(status: Stage['status'], reason: string): DynamicStageResult {
-  return { stage: { stage: '动态指标', status, reason }, tables: [], ratedCount: 0 }
+export type RoofWarningResult = {
+  title: string
+  answer: string
+  summaryTables: ReturnType<typeof summarizeTable>[]
+  period?: Period
+  session: string
+  callId: string
+  roofMaps?: string
+  tables: { title: string; artifact_id: string; row_count: number; complete: boolean | null }[]
+  datasets: []
+  reports: []
+  downloads: DownloadRef[]
+  presentation_warnings: string[]
 }
 
-async function dynamicAssessment(ctx: any, args: RoofWarningArgs, exec: Execution, session: string, tool: string): Promise<DynamicAssessmentDelivery> {
-  if (args.static_only) return { result: dynamicStatus('未执行', '本次仅执行静态试算') }
-  if (!ROOF_MONITORING_SITE.workfaces.includes(args.workface)) {
-    return { result: dynamicStatus('未执行', `工作面 ${args.workface} 未配置红柳煤矿全矿动态监测`) }
-  }
-  try {
-    const data = openDynamicData(ctx, exec, session, tool)
-    const result = await analyzeDynamicWarnings(data.monitoring, args.workface, args.start_time ?? '', args.end_time ?? '', exec.signal)
-    await data.authorize()
-    return { result, data }
-  } catch {
-    exec.signal.throwIfAborted()
-    return { result: dynamicStatus('失败', '动态数据服务或来源授权不可用') }
-  }
+export type RoofWarningDelivery = {
+  tool: string
+  presentationMeta(value: RoofWarningResult): unknown
 }
+
+/** 图件 v2 传输协议，保留客户端和历史交付所依赖的字段。 */
+export type ProtectionResult = {
+  remaining: number
+  margin: number
+  judgment: GeometryJudgment
+}
+
+export type FractureResult = {
+  empirical: number
+  ratio: number
+  control: number
+  required: number
+  protection: ProtectionResult[]
+}
+
+export type MapCell = {
+  index: number
+  at: XY
+  area: number
+  level?: ZoneLevel
+  q?: number
+  richnessLevel?: ZoneLevel
+  channelLevel?: ZoneLevel
+  risk?: number
+  progress?: number
+  thickness?: number
+  fracture?: FractureResult
+  method?: string
+  gap?: string
+}
+
+export type RoofMap = {
+  kind: MapKind
+  title: string
+  unit: string
+  levels: readonly string[]
+  criteria: string[]
+  method: string
+  grid: GridLayout
+  calculationBoundary: XY[]
+  /** 额外裁去进尺资料未覆盖的区域。 */
+  coverageBoundary?: XY[]
+  cells: MapCell[]
+}
+
+export type RoofMapsData = {
+  version: 2
+  workface: string
+  mine: string
+  richnessUnit: string
+  displayBounds: Bounds
+  mineBoundary: XY[]
+  workfaces: { id: string; boundary: XY[] }[]
+  protectionObjects: string[]
+  samples: StaticMaps['samples']
+  maps: RoofMap[]
+}
+
+export type RoofMapsView = { session: string; roofMaps: string }
+
+// ============================================================
+// 二、顶板水害预警分析主流程
+// ============================================================
 
 export async function analyzeRoofWaterWarning(
   ctx: any, config: RoofWarningSettings, args: RoofWarningArgs, exec: Execution, delivery: RoofWarningDelivery,
 ): Promise<RoofWarningResult> {
+  // -------------------- 步骤 1：可信工具授权、应用、会话及参数校验 --------------------
+  // 工具入口已按公开 schema 校验输入，此处确认可信应用、根会话与部署目录。
   const { signal } = exec
   const owner = await authorizeTool(ctx.shellRuntime, exec, delivery.tool)
   const task = ctx.analysis.taskIdentity(exec.agent)
@@ -43,10 +113,180 @@ export async function analyzeRoofWaterWarning(
   const directory = config.staticDataDir ?? join(config.pluginRoot, staticDataFolder)
   if (!isAbsolute(directory)) throw new Error('部署配置的静态 CSV 目录须为绝对路径')
 
-  const [statics, dynamics] = await Promise.all([
-    analyzeStaticRisk(workface, directory, signal),
-    dynamicAssessment(ctx, { ...args, workface }, exec, task.session, delivery.tool),
-  ])
-  const overall: Stage = { stage: '综合预警', status: '未执行', reason: '实施方案未提供静态分区与动态指标的综合判定规则' }
-  return deliverAssessment(ctx, exec, delivery, { owner, task, workface, statics, dynamics, overall })
+  // -------------------- 步骤 2：静态三图与动态监测独立并行 --------------------
+  let dataAccessReader: ReturnType<typeof createDataAccessReader> | undefined
+  const staticEvaluation = analyzeStaticRisk(workface, directory, signal)
+  const dynamicEvaluation = (async (): Promise<DynamicAssessmentResult> => {
+    const unavailable = (status: Stage['status'], reason: string): DynamicAssessmentResult => ({
+      stage: { stage: '动态指标', status, reason }, tables: [], ratedCount: 0, assessments: [],
+    })
+    if (args.static_only) return unavailable('未执行', '本次仅执行静态试算')
+    if (!monitoringSite.workfaces.includes(workface)) {
+      return unavailable('未执行', `工作面 ${workface} 未配置${monitoringSite.name}全矿动态监测`)
+    }
+    try {
+      dataAccessReader = createDataAccessReader(ctx, exec, task.session, delivery.tool)
+      const result = await analyzeDynamicWarnings(dataAccessReader.read, workface, args.start_time ?? '', args.end_time ?? '', signal)
+      await dataAccessReader.authorize()
+      return result
+    } catch {
+      signal.throwIfAborted()
+      dataAccessReader = undefined
+      return unavailable('失败', '动态数据服务或来源授权不可用')
+    }
+  })()
+  const [staticResult, evaluatedDynamicResult] = await Promise.all([staticEvaluation, dynamicEvaluation])
+  let dynamicResult = evaluatedDynamicResult
+
+  // -------------------- 步骤 3：保存分项完整制品及其可信来源 --------------------
+  const callId = String(exec.callId)
+  const authorize = () => authorizeTool(ctx.shellRuntime, exec, delivery.tool)
+  const tableRefs: RoofWarningResult['tables'] = []
+  const artifacts: Artifact[] = []
+
+  async function saveTable(table: Table, source: Record<string, unknown>) {
+    await authorize()
+    return ctx.analysis.artifacts.save(task.session, table.title, {
+      columns: table.columns, rows: (async function* () { yield* table.rows })(),
+    }, {
+      kind: 'water-hazard-assessment', tool: delivery.tool, task: task.task, run: task.run,
+      call: callId, lineageVersion: 1, complete: table.complete ?? null, ...source,
+    }, signal) as Promise<Artifact>
+  }
+
+  function recordTable(table: Table, artifact: Artifact) {
+    tableRefs.push({ title: table.title, artifact_id: artifact.id, row_count: artifact.row_count, complete: table.complete ?? null })
+    artifacts.push(artifact)
+  }
+
+  const localSource = { system: 'local-csv', files: staticResult.sources, sourceTools: [delivery.tool], workface }
+  for (const table of staticResult.tables) {
+    if (table.columns.length) recordTable(table, await saveTable(table, localSource))
+  }
+  if (dataAccessReader && dynamicResult.tables.length) {
+    const dynamicData = dataAccessReader
+    try {
+      const saved = []
+      for (const table of dynamicResult.tables) {
+        await dynamicData.authorize()
+        saved.push({ table, artifact: await saveTable(table, dynamicData.source(dynamicResult.period)) })
+      }
+      await dynamicData.authorize()
+      for (const { table, artifact } of saved) recordTable(table, artifact)
+    } catch {
+      signal.throwIfAborted()
+      dynamicResult = { stage: { stage: '动态指标', status: '失败', reason: '动态结果保存失败或来源授权不可用' }, tables: [], ratedCount: 0, assessments: [] }
+    }
+  }
+
+  // -------------------- 步骤 4：根据可交付的静态、动态结果执行综合评估 --------------------
+  const comprehensiveResult = assessComprehensiveWarning(staticResult, dynamicResult)
+
+  // -------------------- 步骤 5：汇总分析状态及静态分区图交付 --------------------
+  const stages = [staticResult.stage, dynamicResult.stage, comprehensiveResult]
+  const statusTable: Table = {
+    title: '分析阶段状态', columns: ['阶段', '状态', '原因'],
+    rows: stages.map(({ stage, status, reason }) => ({ 阶段: stage, 状态: status, 原因: reason })),
+  }
+  // 状态表只记录各阶段可交付状态，来源数据各自保留在静态与动态制品中。
+  recordTable(statusTable, await saveTable(statusTable, { system: 'water-hazard-assessment', sourceTools: [delivery.tool], workface }))
+  const { roofMaps, presentation_warnings } = await deliverRoofMaps(staticResult.mapData, {
+    owner, authorize, pending: () => ctx.coalWaterHazard.roofMaps,
+  }, signal)
+  const title = `${workface}工作面顶板水害预警分析`
+  const { period, ratedCount } = dynamicResult
+  const maps = staticResult.mapData?.maps.map(({ title, method }) => `${title}（${method}）`).join('、')
+  const answer = [
+    `# ${title}`,
+    '## 1. 顶板水害静态分区图',
+    `${inlineText(staticResult.stage.reason)}。${maps ? `已交付${maps}及计算明细。` : ''}静态分级和几何判定用于试算，正式应用须经专业核定。`,
+    '## 2. 动态监测指标',
+    `${period ? `${monitoringSite.name}全矿动态监测周期为${period.start}至${period.end}（北京时间）。` : ''}动态监测${dynamicResult.stage.status}。${inlineText(dynamicResult.stage.reason)}。` +
+      (dynamicResult.tables.length ? `有${ratedCount}个测点取得单项等级，最低等级、候选等级和缺项见监测动态指标状态表及逐日明细。` : ''),
+    '## 3. 综合预警',
+    `综合预警${comprehensiveResult.status}。${inlineText(comprehensiveResult.reason)}。`,
+  ].join('\n\n')
+  const value: RoofWarningResult = {
+    title,
+    answer,
+    summaryTables: [...dynamicResult.tables, ...staticResult.summaries].map(summarizeTable),
+    ...(dynamicResult.period ? { period: dynamicResult.period } : {}),
+    session: task.session, callId, tables: tableRefs,
+    downloads: artifacts.map(({ id, session, purpose, row_count, created_at, expires_at }) =>
+      ({ id, session, purpose, row_count, created_at, expires_at })),
+    datasets: [], reports: [], presentation_warnings, ...(roofMaps ? { roofMaps } : {}),
+  }
+  // -------------------- 步骤 6：保存 DSH 任务结果并返回 --------------------
+  await authorize()
+  await ctx.analysis.taskResults.save({
+    ...task, call: callId, seq: exec.agent.session.seq, tool: delivery.tool,
+    value, meta: delivery.presentationMeta(value),
+  }, signal)
+  return value
+}
+
+// ============================================================
+// 三、结果交付所需的图件转换及共用格式处理
+// ============================================================
+
+/** 字段作为行内文字插入正文，避免意外生成 Markdown 标记。 */
+function inlineText(value: string): string {
+  return value.replace(/\s+/g, ' ').trim().replace(/[\\<>`*_\[\]&~#]/g, '\\$&')
+}
+
+function summarizeTable({ title, columns, rows }: Table) {
+  return {
+    title, columns, row_count: rows.length,
+    rows: rows.slice(0, 20).map(row => Object.fromEntries(columns.map(column => {
+      const value = row[column] ?? null
+      if (typeof value !== 'string') return [column, value]
+      const text = value.replace(/\s+/g, ' ').trim()
+      return [column, text.length > 160 ? `${text.slice(0, 160)}…` : text]
+    }))),
+  }
+}
+
+export async function deliverRoofMaps(
+  data: StaticMaps | undefined,
+  access: { owner: Owner; authorize(): Promise<unknown>; pending(): Pick<RoofMapsStore, 'publish'> },
+  signal: AbortSignal,
+): Promise<Pick<RoofWarningResult, 'roofMaps' | 'presentation_warnings'>> {
+  if (data) {
+    try {
+      await access.authorize()
+      signal.throwIfAborted()
+      const roofMaps = access.pending().publish(access.owner, serializeRoofMaps(data))
+      return { roofMaps, presentation_warnings: [] }
+    } catch {
+      signal.throwIfAborted()
+      return { presentation_warnings: ['顶板静态分区图交付失败，业务计算结果仍保留。'] }
+    }
+  }
+  return { presentation_warnings: [] }
+}
+
+/** 图件 v2 的既有短字段仅在交付边界转换。业务模型保留保护对象身份及不同面积、原因。 */
+export function serializeRoofMaps(data: StaticMaps): RoofMapsData {
+  return {
+    ...data, version: 2,
+    maps: data.maps.map(map => ({
+      ...map,
+      cells: map.cells.map(cell => {
+        const { fracture } = cell
+        return {
+          index: cell.index, at: cell.calculationPoint, area: cell.classifiedAreaM2,
+          level: cell.level, q: cell.q, richnessLevel: cell.richnessLevel, channelLevel: cell.channelLevel,
+          risk: cell.hazardIndex, progress: cell.progress, thickness: cell.thickness, method: cell.method,
+          gap: map.kind === 'richness' ? cell.interpolationFallbackReason : cell.unclassifiedReason,
+          fracture: fracture && {
+            empirical: fracture.empiricalHeightM, ratio: fracture.ratioBasedHeightM,
+            control: fracture.controllingHeightM, required: fracture.requiredProtectionThicknessM,
+            protection: [fracture.primaryProtection, ...fracture.auxiliaryProtection].map(result => ({
+              remaining: result.remainingThicknessM, margin: result.protectionMarginM, judgment: result.judgment,
+            })),
+          },
+        }
+      }),
+    })),
+  }
 }

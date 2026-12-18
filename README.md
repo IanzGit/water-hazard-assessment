@@ -12,34 +12,31 @@
 
 ```text
 src/
-├── index.ts、agent.ts、host.ts、client.ts
+├── index.ts、agent.ts、host.ts
+├── client.ts                     DSH 插槽、图件绘制、缩放及指针交互
 ├── tools/analyze-roof-water-warning.ts
 └── services/roof-water-warning/
-    ├── index.ts                  授权入口、静态与动态编排、综合状态
-    ├── config.ts                 现场参数、测点、分区及预警阈值
-    ├── static-assessment.ts      静态三图、物理量、面积统计和计算明细
-    ├── static-data.ts            本地 CSV 解析、坐标转换、校验及 SHA-256
-    ├── richness-interpolation.ts 球状 Kriging、变异函数拟合和 IDW 回退
-    ├── geometry.ts               二维几何、网格、裁剪及代表点
-    ├── dynamic-assessment.ts     四类指标计算、日判定、覆盖及汇总
-    ├── monitoring-data.ts        公开服务、完整制品、时间及测点数据核验
-    ├── delivery.ts               DSH 制品、来源授权、图件、CSV 与任务结果
-    ├── assessment-result.ts      静动态共用的阶段和表格结果及完整行组装
-    ├── map-protocol.ts           图件 v2 通信字段和资源路由
-    ├── visualization.ts         同尺度底图、分区、缩放和指针交互
-    └── data/                    四份静态 CSV 的默认维护目录
+    ├── index.ts                    总入口、各阶段编排、制品、图件 v2 及 DSH 任务结果
+    ├── config.ts                   矿井与工作面、现场参数、测点、分区及预警阈值
+    ├── static-assessment.ts        CSV、几何网格、插值、静态三图与计算明细
+    ├── dynamic-assessment.ts       平台取数、完整制品、四类监测判定与逐日明细
+    ├── comprehensive-assessment.ts 静态与动态指标综合研判
+    └── data/                      四份静态 CSV 的默认维护目录
 ```
 
-从 `index.ts`、`config.ts`、`static-assessment.ts` 和 `dynamic-assessment.ts` 可以了解业务流程及判据。`calculateStaticRisk` 接收已解析的普通数据，导水裂隙带先按真实裁剪网格计算，危险性复用其代表位置及裂隙结果。`calculateRainfallWarning`、`calculateInflowWarning`、`calculateDrainageWarning` 和 `calculateBoreholeWaterLevelWarning` 接收标准化的时序数据和滑动窗口，可离开 DSH 单独测试。历史仍按日流式读取，长观孔共享批量请求。`delivery.ts` 将领域计算结果转换为现行 v2 图件和完整制品。`assessment-result.ts` 仅存放两项分析共同使用的阶段状态及表格组装，解除内部对业务入口的反向引用。
+阅读业务时从 [总入口](src/services/roof-water-warning/index.ts) 的 `analyzeRoofWaterWarning` 开始。它核验授权和可信会话，启动静态和动态评估，保存完整分项制品，使用实际可交付的分项结果进行综合评估，汇总状态并交付图件与 DSH 任务结果。
 
-| 旧模块 | 重构去向 |
+| 阅读或修改的业务 | 对应实现 |
 | --- | --- |
-| `static.ts` | `static-assessment.ts` |
-| `spatial.ts` | `richness-interpolation.ts`（插值算法）和 `geometry.ts`（通用几何），进尺换算归入 `static-assessment.ts` |
-| `dynamic.ts`、`rules.ts` | `dynamic-assessment.ts`（四项判据与计算），数值阈值归入 `config.ts` |
-| `platform.ts` | `monitoring-data.ts` |
-| `monitoring-points.ts` | `config.ts` |
-| 旧 `index.ts` 的交付部分 | `delivery.ts` |
+| 现场信息、公式参数、权重及分级判据 | [config.ts](src/services/roof-water-warning/config.ts) |
+| 静态三图及面积统计 | [static-assessment.ts](src/services/roof-water-warning/static-assessment.ts) 的 `analyzeStaticRisk` |
+| 四类动态监测从获取数据到预警等级 | [dynamic-assessment.ts](src/services/roof-water-warning/dynamic-assessment.ts) 的 `analyzeDynamicWarnings` 及各指标分析函数 |
+| 静动态综合规则 | [comprehensive-assessment.ts](src/services/roof-water-warning/comprehensive-assessment.ts) 的 `assessComprehensiveWarning` |
+| 完整制品、图件传输、任务结果、展示 | [index.ts](src/services/roof-water-warning/index.ts) 与 [client.ts](src/client.ts) |
+
+静态入口顺序完成 CSV 读取及核验、富水性模型和矿区分区、工作面进尺与煤厚换算、导水裂隙带几何校核、同格危险性叠加及面积统计。保留 CSV 解析、几何裁剪、插值和独立公式供重复使用和数值验证。同一入口也可接收已解析的静态业务数据用于离线测试。
+
+动态评估直接使用统一的数据读取函数，按日查询完整历史制品、校验测点与采样时间。`analyzeRainfall`、`analyzeInflow`、`analyzeDrainage`、`analyzeBoreholeWaterLevel` 在各自业务中执行相关取数及计算，日评级公式可以离开 DSH 验证。长观孔共享批量请求，按测点保存各自的历史、评级和覆盖情况。综合评估使用结构化分项结果。现行综合判据待确认，交付状态维持「未执行」。
 
 插件入口原有 `RoofMetric`、`SensorBinding` 类型名保留为 `MonitoringMetric` 和 `MonitoringPointConfig` 的兼容导出。图件的简短字段在交付边界序列化，核心计算使用明确的物理量、保护对象身份、资料覆盖面积和分级面积。动态日判定使用 `rated`、`candidate`、`minimum`、`unavailable` 四种状态，单独记录覆盖完整性与是否全窗获评，同级按后一个有计算值的结果保留其判定性质。
 
@@ -172,3 +169,21 @@ node scripts/check-structure.mjs
 | `pnpm -r --no-bail --if-present test` | 14 个工作区通过，3 个工作区既有失败与基线逐项一致 |
 
 递归测试中数据接入 64/65、query 150/154、矿压 28/29，失败项与前述 2026-12-17 复验记录一致，本次修改全部集中在水害插件。构建采用隔离同步配置，正式部署与真实上游验收待授权执行。
+
+### 顶板水害五文件业务重构复验（2026-12-18）
+
+基于 `feature/roof-water-warning-static` 分支上的十二文件实现继续重构，开始时现有 40 项插件测试全部通过。完成后业务目录保留五个 TypeScript 文件及原 `data/`，前端绘制和会话交互归入已有 `src/client.ts`。静态三图的计算步骤、动态评估的四类指标和 DSH 制品交付均已集中到对应业务文件；综合指标在分项结果保存及来源授权后评估，状态仍为「未执行」。测试保留原有 40 项并补充综合状态与结构化评级性质断言。
+
+| 验证项 | 本次结果 |
+| --- | --- |
+| `pnpm --filter @coal/water-hazard-assessment test` | 40/40 通过 |
+| `pnpm typecheck` | 通过 |
+| `pnpm build`（隔离构建） | 通过，生产清单已构建 |
+| `node scripts/check-structure.mjs` | 通过 |
+| 源码及构建 CSV 两次 `verify-site-static.ts` | 五项完整 SHA-256 与上节基线一致 |
+| 两种降雨增量周期的动态夹具 | 原阶段状态、时段、评级数与完整表格的 SHA-256 与上节基线一致，另保留内部逐点逐日结构化评级 |
+| Chrome 浏览器夹具 | 三图和单富水性图、缩放及复位、危险性图指针保护对象明细、CSV 下载、会话切换、刷新后的图件过期均正常 |
+| `pnpm test` | 24/25 通过，既有 Skill 计数断言仍失败（实际 17、期望 16） |
+| `pnpm -r --no-bail --if-present test` | 14 个工作区通过；数据接入 64/65、query 150/154、矿压 28/29，和上节既有失败一致 |
+
+现场静态数据复验仍为 13 个富水性样点、18 个煤厚位置和三张图，球状 Kriging 0 格回退；工作面未分级面积 4,410.29 m²，占 0.850%。静态计算使用本地现场 CSV，动态数据使用合成夹具。正式静动态综合判据、真实管控平台与真实模型会话仍需现场确认和验收。

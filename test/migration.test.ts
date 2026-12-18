@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { fitVariogram } from '../src/services/roof-water-warning/richness-interpolation.ts'
+import { fitVariogram } from '../src/services/roof-water-warning/static-assessment.ts'
 import { calculateRainfallWarning, calculateInflowWarning, calculateDrainageWarning, calculateBoreholeWaterLevelWarning,
   selectHighestSeverityAssessment, scoreDrainage, scoreInflow, scoreWaterLevel } from '../src/services/roof-water-warning/dynamic-assessment.ts'
 
-import { DAY, HOUR, clock, dateValue, resolveRoofPeriod, type Sample, type RealReading } from '../src/services/roof-water-warning/monitoring-data.ts'
+import { DAY, HOUR, clock, dateValue, resolveRoofPeriod, type Sample, type RealReading } from '../src/services/roof-water-warning/dynamic-assessment.ts'
 
 const reference = JSON.parse(readFileSync(new URL('./fixtures/reference.json', import.meta.url), 'utf8'))
 
