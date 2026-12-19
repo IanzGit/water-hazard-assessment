@@ -1,11 +1,11 @@
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { staticConfig, staticFiles } from '../../src/services/roof-water-warning/config.ts'
+import { dirname, join } from 'node:path'
+import { staticConfig, staticFiles } from './mine-catalog.ts'
 
 export const easting = 36390233.9
 const north = 4_200_000
-export const thicknessFile = staticConfig.workfaces.I040206.thicknessFile
+export const thicknessFile = staticConfig.workface!.thicknessFile
 const rectangle = (minX: number, maxX: number, minY: number, maxY: number) => [
   [easting + minX, north + minY], [easting + maxX, north + minY],
   [easting + maxX, north + maxY], [easting + minX, north + maxY],
@@ -37,6 +37,10 @@ export async function csvFixture(t: { after(callback: () => Promise<void>): void
     ].join('\n'),
     ...overrides,
   }
-  await Promise.all(Object.entries(contents).map(([file, content]) => writeFile(join(directory, file), '\uFEFF' + content)))
+  await Promise.all(Object.entries(contents).map(async ([file, content]) => {
+    const path = join(directory, file)
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, '\uFEFF' + content)
+  }))
   return directory
 }

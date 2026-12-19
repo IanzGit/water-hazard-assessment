@@ -4,10 +4,14 @@ import { createHash } from 'node:crypto'
 import { serializeRoofMaps } from '../src/services/roof-water-warning/index.ts'
 import { resolve } from 'node:path'
 import { analyzeStaticRisk, calculateMiningProgress, polygonArea } from '../src/services/roof-water-warning/static-assessment.ts'
-import { staticConfig, staticSourceFolder } from '../src/services/roof-water-warning/config.ts'
+import { mineCatalogFile, staticSourceFolder } from '../src/services/roof-water-warning/config.ts'
+import { loadMineCatalog, resolveAssessmentTarget } from '../src/services/roof-water-warning/mine-catalog.ts'
 
 const source = process.argv[2] ?? process.env.WATER_HAZARD_STATIC_DATA_DIR ?? resolve(import.meta.dirname, '..', staticSourceFolder)
-const result = await analyzeStaticRisk('I040206', resolve(source), AbortSignal.timeout(20_000))
+const catalog = await loadMineCatalog(process.argv[3] ?? resolve(import.meta.dirname, '..', mineCatalogFile))
+const { static: staticConfig } = resolveAssessmentTarget(catalog, 'I040206', 'hongliu')
+assert.ok(staticConfig?.workface?.advance)
+const result = await analyzeStaticRisk('I040206', resolve(source), AbortSignal.timeout(20_000), staticConfig)
 const samples = result.tables.find(table => table.title === '回采进尺与煤厚样点试算')?.rows ?? []
 const expectedProgress = [...Array.from({ length: 17 }, (_, i) => i * 100), 1660]
 assert.deepEqual(samples.map(row => row['回采进尺(m)']), expectedProgress, result.stage.reason)
@@ -16,7 +20,7 @@ const close = (actual: unknown, value: number, epsilon = 1e-8) =>
 for (const row of samples) {
   const progress = Number(row['回采进尺(m)'])
   const m = Number(row['煤厚(m)'])
-  close(calculateMiningProgress([Number(row['原表横坐标Y(m)']), 0], staticConfig.workfaces.I040206.advance!), progress)
+  close(calculateMiningProgress([Number(row['原表横坐标Y(m)']), 0], staticConfig.workface.advance), progress)
   const empirical = m < 3 ? 20 * Math.sqrt(m) + 10 : 20 * m + 10
   const ratio = 19.04 * m
   const control = Math.max(empirical, ratio)

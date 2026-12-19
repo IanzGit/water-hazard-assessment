@@ -1,6 +1,7 @@
-import { monitoringSite as site, type MonitoringPointConfig } from '../../src/services/roof-water-warning/config.ts'
-import { clock, formatBeijingDate, DAY, HOUR, dateValue, type WaterHazardRead, type ApiRow } from '../../src/services/roof-water-warning/dynamic-assessment.ts'
+import type { BoundPoint } from '../../src/services/roof-water-warning/mine-catalog.ts'
+import { clock, formatBeijingDate, DAY, HOUR, dateValue, type ApiRow } from '../../src/services/roof-water-warning/dynamic-assessment.ts'
 import { fixtureDataAccess, fixtureReader } from './data-access.ts'
+import { dynamicConfig } from './mine-catalog.ts'
 
 type Request = { path: string; form: URLSearchParams }
 export function mockBusiness(handler: (request: Request) => unknown | Promise<unknown>) {
@@ -16,14 +17,14 @@ export function mockBusiness(handler: (request: Request) => unknown | Promise<un
     return data instanceof Response ? data : Response.json({ IsSuccess: true, Data: data })
   }
   const dataAccess = fixtureDataAccess(fetcher)
-  return { api: ((request) => fixtureReader(dataAccess, request)) satisfies WaterHazardRead, requests, fetcher }
+  return { api: fixtureReader(dataAccess), requests, fetcher }
 }
 
 export const dataTable = (rows: ApiRow[], total = rows.length) =>
   ({ rows, total, pageIndex: 1, pageCount: 1, pageSize: 10000 })
 
-export const pointDefinition = (point: MonitoringPointConfig): ApiRow => ({
-  UnitId: site.unitId, SubSysId: site.subSysId, PointId: point.pointId, Name: point.name,
+export const pointDefinition = (point: BoundPoint): ApiRow => ({
+  UnitId: point.unitId, SubSysId: point.subSysId, PointId: point.pointId, Name: point.name,
   Code: point.code, Unit: point.unit.replace('m³', 'm3'), ValueTypeId: point.valueTypeId,
   IsSum: point.metric === 'drainage',
 })
@@ -32,7 +33,7 @@ export const sampleDay = '2026-08-08'
 export const sampleDate = dateValue(sampleDay)
 export const fixtureNow = Date.parse('2026-08-09T01:00:00+08:00')
 
-function samples(point: MonitoringPointConfig, hourly: boolean, begin: string, end: string): ApiRow[] {
+function samples(point: BoundPoint, hourly: boolean, begin: string, end: string): ApiRow[] {
   const date = dateValue(begin.slice(0, 10))
   const daysAgo = (sampleDate - date) / DAY
   const binding = pointDefinition(point)
@@ -54,14 +55,14 @@ function samples(point: MonitoringPointConfig, hourly: boolean, begin: string, e
     .filter(row => row.ValueTime >= begin && row.ValueTime < end)
 }
 
-export function roofMonitoringFixture(customize?: (request: Request, rows: ApiRow[]) => unknown) {
+export function roofMonitoringFixture(customize?: (request: Request, rows: ApiRow[]) => unknown, configuredPoints = dynamicConfig.points) {
   return mockBusiness(request => {
     const { path, form } = request
     const ids = form.get('pointIds')?.split(',').filter(Boolean).map(Number) ?? []
-    const points = site.points.filter(point => ids.length === 0 || ids.includes(point.pointId))
+    const points = configuredPoints.filter(point => ids.length === 0 || ids.includes(point.pointId))
     let rows: ApiRow[]
     if (path.endsWith('/GetPointInfo')) {
-      rows = points.map(pointDefinition)
+      rows = points.filter(point => point.subSysId === Number(form.get('subSysId'))).map(pointDefinition)
     } else if (path.endsWith('/GetPointRealData2')) {
       rows = points.filter(point => point.pointId !== 18415642).map(point => ({
         ...pointDefinition(point),

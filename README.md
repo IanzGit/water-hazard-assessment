@@ -1,25 +1,27 @@
 # 水害评估
 
-在 DSH 调用 `analyze_roof_water_warning`，以工作面编号选择对象。插件交付静态三图、详细 CSV、动态监测和综合预警状态。操作口径见 [水害评估 Skill](skills/water-hazard-assessment-guide/SKILL.md)。
+在 DSH 调用 `analyze_roof_water_warning`，按矿井和工作面选择对象。插件交付可用的静态图、详细 CSV、动态监测和综合预警状态。操作口径见 [水害评估 Skill](skills/water-hazard-assessment-guide/SKILL.md)。
 
 ```json
-{"workface":"I040206","static_only":true}
+{"mine":"hongliu","workface":"I040206","static_only":true}
 ```
 
-`static_only` 可省略。I040206 可同时分析红柳煤矿全矿动态监测。传入 `start_time` 和 `end_time` 时，使用北京时间的自然日，包含首尾两日。省略两项时分析当天，截至工具执行时刻。
+`mine` 可填矿井 ID、名称或别名，优先用 ID。省略时，工作面须能在本部署的可用矿井中唯一定位；多矿同号时提示指定矿井。`static_only` 可省略；动态评估使用目标工作面配置的测点。`start_time` 和 `end_time` 成对提供，按北京时间自然日含首尾；省略两项时分析当天至执行时刻。
 
 ## 代码结构
 
 ```text
+mines.yaml                       矿井、工作面、测点及判据的现场目录
 src/
 ├── index.ts、agent.ts、host.ts
 ├── client.ts                     DSH 插槽、图件绘制、缩放及指针交互
 ├── tools/analyze-roof-water-warning.ts
 └── services/roof-water-warning/
     ├── index.ts                    总入口、各阶段编排、制品、图件 v2 及 DSH 任务结果
-    ├── config.ts                   矿井与工作面、现场参数、测点、分区及预警阈值
+    ├── config.ts                   公共公式常数、类型和数据动作
+    ├── mine-catalog.ts             目录校验与分析对象解析
     ├── static-assessment.ts        CSV、几何网格、插值、静态三图与计算明细
-    ├── dynamic-assessment.ts       平台取数、完整制品、四类监测判定与逐日明细
+    ├── dynamic-assessment.ts       平台取数、四类监测判定与逐日明细
     ├── comprehensive-assessment.ts 静态与动态指标综合研判
     └── data/                      四份静态 CSV 的默认维护目录
 ```
@@ -28,7 +30,7 @@ src/
 
 | 阅读或修改的业务 | 对应实现 |
 | --- | --- |
-| 现场信息、公式参数、权重及分级判据 | [config.ts](src/services/roof-water-warning/config.ts) |
+| 现场信息、测点、公式参数、权重及分级判据 | [mines.yaml](mines.yaml) |
 | 静态三图及面积统计 | [static-assessment.ts](src/services/roof-water-warning/static-assessment.ts) 的 `analyzeStaticRisk` |
 | 四类动态监测从获取数据到预警等级 | [dynamic-assessment.ts](src/services/roof-water-warning/dynamic-assessment.ts) 的 `analyzeDynamicWarnings` 及各指标分析函数 |
 | 静动态综合规则 | [comprehensive-assessment.ts](src/services/roof-water-warning/comprehensive-assessment.ts) 的 `assessComprehensiveWarning` |
@@ -36,24 +38,32 @@ src/
 
 静态入口顺序完成 CSV 读取及核验、富水性模型和矿区分区、工作面进尺与煤厚换算、导水裂隙带几何校核、同格危险性叠加及面积统计。保留 CSV 解析、几何裁剪、插值和独立公式供重复使用和数值验证。同一入口也可接收已解析的静态业务数据用于离线测试。
 
-动态评估直接使用统一的数据读取函数，按日查询完整历史制品、校验测点与采样时间。`analyzeRainfall`、`analyzeInflow`、`analyzeDrainage`、`analyzeBoreholeWaterLevel` 在各自业务中执行相关取数及计算，日评级公式可以离开 DSH 验证。长观孔共享批量请求，按测点保存各自的历史、评级和覆盖情况。综合评估使用结构化分项结果。现行综合判据待确认，交付状态维持「未执行」。
+动态评估按日查询历史数据，使用标记完整的响应行并校验测点与采样时间。`analyzeRainfall`、`analyzeInflow`、`analyzeDrainage`、`analyzeBoreholeWaterLevel` 在各自业务中执行相关取数及计算，日评级公式可以离开 DSH 验证。长观孔共享批量请求，按测点保存各自的历史、评级和覆盖情况。综合评估使用结构化分项结果。现行综合判据待确认，交付状态维持「未执行」。
 
 插件入口原有 `RoofMetric`、`SensorBinding` 类型名保留为 `MonitoringMetric` 和 `MonitoringPointConfig` 的兼容导出。图件的简短字段在交付边界序列化，核心计算使用明确的物理量、保护对象身份、资料覆盖面积和分级面积。动态日判定使用 `rated`、`candidate`、`minimum`、`unavailable` 四种状态，单独记录覆盖完整性与是否全窗获评，同级按后一个有计算值的结果保留其判定性质。
 
+## 新增矿井、工作面或测点
+
+1. **新增矿井**：在 [mines.yaml](mines.yaml) 的 `mines` 下增加稳定的矿井 ID，填写名称、可选别名、静态 CSV 和煤层资料（用到静态评估时）、平台 `UnitId`（用到监测时）以及带版本的 `ruleProfiles`。用该矿核定的口径和参数。修订判据时新增版本键，并修改使用它的工作面。
+2. **新增工作面**：在所属矿井的 `workfaces` 下按编号登记，指定 `ruleProfile`。静态工作面填写煤层、进尺/煤厚文件、保护对象及权重；可以用 `boundaryFile` 设置独立边界，其余工作面继续使用全矿工作面底图。动态配置可独立启用。
+3. **新增测点**：工作面独有的点放在本面的 `points`；多个工作面共用的点在同矿 `sharedPoints` 中定义一次，各工作面通过 `useSharedPoints` 明确引用。点号、子系统、平台编码、名称、类型、单位与采样口径须对应平台实物。新增已有指标类型的测点无需改代码。报告会区分两种归属，公共点的读数保持原监测范围。
+
+构建和运行都会校验目录版本、重复编号、资料路径、跨矿资料冲突、判据及公共测点引用。当前数据服务连接一个受控上游，历史查询只接受 `PointId`，因此同一部署内 `platformUnitId` 和已定义的 `PointId` 不得跨矿重复。测点目录按子系统获取，取历史前核验其矿井归属。若其他矿使用另一套平台，由数据接入层配置并核验来源；水害目录不接受接口地址或凭据。
+
 ## 静态数据与部署
 
-四份静态 CSV 统一在插件内的 [src/services/roof-water-warning/data/](src/services/roof-water-warning/data/) 维护，已随源码纳入应用仓库。构建默认从该目录复制配置需用的 CSV 到插件的 `dist/static-data/`，运行时读取构建副本，完整应用部署包随插件交付该目录。独立检出、CI 和异地构建均可直接使用仓库中的资料。确需使用独立维护源时，可用环境变量 `WATER_HAZARD_STATIC_DATA_DIR` 显式覆盖构建来源。默认维护目录为空或不存在、或其中缺少配置需用的 CSV 时，构建会提示并清除对应的旧副本，避免继续使用上次资料；显式指定的维护目录无法读取时构建失败。交付前可运行下节实数验收命令检查包内数据。
+包内资料在 [src/services/roof-water-warning/data/](src/services/roof-water-warning/data/) 维护。构建将校验后的目录放入 `dist/mines.yaml`，只复制目录引用的 CSV 到 `dist/static-data/`。新增矿井的 CSV 建议用矿井 ID 分子目录，路径相对于资料根目录。构建维护源可用 `WATER_HAZARD_MINE_CATALOG_FILE` 和 `WATER_HAZARD_STATIC_DATA_DIR` 覆盖；缺少 CSV 时提示并清除对应旧副本，显式指定的维护目录无法读取时构建失败。
 
 | CSV | 字段 |
 | --- | --- |
-| 红柳煤矿_井田边界坐标.csv | 点号、X（东）、Y（北） |
-| 红柳煤矿_工作面边界坐标.csv | 工作面编号、顶点序号、X（东）、Y（北） |
-| 疏放水前单位涌水量.csv | 编号、X（北）、Y（东）、q |
-| I040206工作面回采进尺与煤厚.csv | 回采进尺(m)、位置横坐标Y（东）、煤厚/采高(m) |
+| `staticData.boundary`：井田边界 | 点号、X（东）、Y（北） |
+| `staticData.faces` / `boundaryFile`：工作面边界 | 工作面编号、顶点序号、X（东）、Y（北） |
+| `staticData.richness`：单位涌水量样点 | 编号、X（北）、Y（东）、q |
+| `static.thicknessFile`：工作面进尺与煤厚 | 回采进尺(m)、位置横坐标Y（东）、煤厚/采高(m) |
 
 每个工作面顶点按序号排列。原表中同编号的多个独立外环以完整序号重新起始，校验后均保留在底图中。当前工作面计算范围要求一个有效的单环。I040206 边界由业务资料维护方提供。水文监测点坐标 CSV 用于核对平台点号。
 
-如在站点维护受限数据目录，可用煤矿应用的 `config.plugins.water-hazard-assessment.staticDataDir` 指定绝对路径。该配置取代包内运行数据目录。取消旧 `databaseUrl` 和 `WATER_HAZARD_DATABASE_URL` 配置即可。工具、插件和 Skill 的现行资源 ID 可继续使用。若角色需动态预警，单独选择 `coal.query.geology` 和 `coal.query.export-data`。现场数据变更后重建交付包，或更新站点已配置的维护目录。
+现场可在 `config.plugins.water-hazard-assessment` 中设置 `mineCatalogFile` 和 `staticDataDir`（绝对路径），分别覆盖包内目录和 CSV 根目录。只开放部分矿井的部署可设置 `allowedMineIds`；省略时使用本部署目录中的矿井。该列表限制此部署的分析对象，不提供按用户分配的矿井权限。动态调用仍需管控平台地质工具 `coal.query.geology` 的授权。工具、插件和 Skill 的现行资源 ID 可继续使用。
 
 ## 计算与交付
 
@@ -62,20 +72,20 @@ src/
 - 危险性沿用导水裂隙带网格及其计算位置，用同点富水性预测等级与导水通道等级按 0.4 和 0.6 加权。保留几何判定字段，并以真实边界裁剪面积统计各等级和未分级区域。风险颜色、交互和 CSV 对应同一网格。
 - 静态图件在本次聊天中通过 `/api/water-hazard-assessment/roof-maps/` 领取，服务端检查应用、用户和根会话，60 秒内可领取一次。刷新、切换会话再返回或服务重启后，已领取的图件按原交付机制过期。完整 CSV 按 DSH 制品归属和有效期提供历史下载。
 
-新增工作面时在 `config.ts` 补充煤层、工作面参数和进尺换算，维护对应 CSV。第四系 129 m、直罗组下段 4.93 m 是 I040206 的参考间距，保护层系数 7 为类比值。导水通道五档及静态风险等级按试算使用，正式应用须核定实际间距、采厚、采高、公式与阈值。
+第四系 129 m、直罗组下段 4.93 m 是红柳 I040206 的参考间距，保护层系数 7 为类比值。导水通道五档及静态风险等级按试算使用，正式应用须核定实际间距、采厚、采高、公式与阈值。
 
 ### 动态监测
 
-[测点与阈值配置](src/services/roof-water-warning/config.ts)集中维护红柳煤矿的监测类型、平台点号及身份。依据为实施方案中的《动态异常检测说明》《实时数据列表》和《红柳煤矿水文监测点坐标》，绑定经实时平台目录核对。变更测点时同时核实矿井、子系统、平台编码、名称、监测类型和计量单位。日排水点还需核实累计属性。
+[红柳配置](mines.yaml)中的测点取自实施方案的《动态异常检测说明》《实时数据列表》和《红柳煤矿水文监测点坐标》。下表是该条目的监测和判据口径。日排水点还需在平台目录核实累计属性。
 
 | 指标 | 数据与计算口径 |
 | --- | --- |
-| 降雨量 | 固定周期的区间增量累计为 3、6、12 小时雨量。现场确认增量语义、起始时间戳和周期后填写 `rainfallIncrementMinutes`。生产常量当前待核定。达到阈值时给出候选等级，持续性待确认。 |
+| 降雨量 | 固定周期的区间增量累计为 3、6、12 小时雨量。现场确认增量语义、起始时间戳和周期后填写测点的 `incrementMinutes`；红柳当前待核定。达到阈值时给出候选等级，持续性待确认。 |
 | 矿井涌水量 | 连续小时均流量乘以 60 分钟得到小时体积。逐整点用最近完整 24 小时体积与此前连续七个 24 小时体积的均值比较。基线为零或小时覆盖不足时标明缺项。 |
 | 矿井排水量 | 使用日总排水测点的日累计最大值。历史完整日要求全天 24 个有效小时和单调累计；正在累计或小时不足时只显示已跨过的最低等级。严格超过 22,584、47,186、71,788、96,390 m³ 时升档。 |
 | 长观孔水位标高 | 逐孔计算相邻两自然日末次有效水位的降幅，与此前 30 个自然日观测的最大变幅比较。基线要求 30 日均有有效观测。 |
 
-动态数据通过 `control-platform-access.v1` 的地质动作获取，并通过完整制品读取。状态表列出平台最近读数及采集时间、分析期等级和覆盖日数，逐日明细提供计算时段、基线、变化和缺项原因。综合预警显示「未执行」，实施方案仅给出单项指标分级。
+动态数据直接使用 `control-platform-access.v1.execute` 地质动作返回的行。历史响应被截断或未标记完整时，该请求覆盖的历史数据记为缺项，不拆分重查。结果制品保存矿井 ID、工作面、判据版本、目录摘要以及实际使用的文件或测点来源，不保存原始监测行。状态表列出平台最近读数及采集时间、分析期等级和覆盖日数，逐日明细提供计算时段、基线、变化和缺项原因。综合预警显示「未执行」，实施方案仅给出单项指标分级。
 
 ## 验收
 
@@ -86,7 +96,7 @@ pnpm --filter @coal/water-hazard-assessment build
 pnpm --filter @coal/water-hazard-assessment test
 pnpm --filter @coal/water-hazard-assessment test:browser
 pnpm exec tsx plugins/water-hazard-assessment/test/verify-site-static.ts
-pnpm exec tsx plugins/water-hazard-assessment/test/verify-site-static.ts plugins/water-hazard-assessment/dist/static-data
+pnpm exec tsx plugins/water-hazard-assessment/test/verify-site-static.ts plugins/water-hazard-assessment/dist/static-data plugins/water-hazard-assessment/dist/mines.yaml
 pnpm typecheck
 pnpm test
 ```
@@ -102,7 +112,7 @@ node scripts/check-structure.mjs
 
 实数验收脚本不传目录时读取插件内 `data/`；传入 `dist/static-data/` 可核验交付副本。脚本逐项核对 I040206 的 18 个位置、公式资料中 4 个示例的显示值及三图覆盖，并输出完整结果的规范化 JSON SHA-256（排序对象字段，保留数组顺序与计算精度）。实施方案中 400 m 的第四系余量 75.7 m 由一位小数显示值相减，计算明细保留全精度 75.618 m，分级使用全精度。浏览器夹具使用合成 CSV 和实际构建客户端，可检查三图、仅富水性图、缩放、指针、CSV 下载、切换会话和刷新。
 
-真实上游只读验收使用 `pnpm exec tsx plugins/water-hazard-assessment/test/live-control-platform.ts`。通过受限环境配置提供 `UPSTREAM_BASE`、`WATER_HAZARD_ACCEPTANCE_START` 和 `WATER_HAZARD_ACCEPTANCE_END`，`WATER_HAZARD_ACCEPTANCE_FACE` 默认 I040206。选取有历史的时段，并确保起始日前有 30 天有效基线。脚本输出点位状态、评级覆盖和请求次数，零个有效评级时返回失败状态。现场复核分为平台点号、历史完整性、样本计算和 DSH 授权制品四项。
+真实上游只读验收使用 `pnpm exec tsx plugins/water-hazard-assessment/test/live-control-platform.ts`。在受限环境中提供 `UPSTREAM_BASE`、`WATER_HAZARD_ACCEPTANCE_START` 和 `WATER_HAZARD_ACCEPTANCE_END`，用 `WATER_HAZARD_ACCEPTANCE_MINE`、`WATER_HAZARD_ACCEPTANCE_FACE` 指定对象；工作面默认 `I040206`，跨矿同号时必填矿井。可用 `WATER_HAZARD_MINE_CATALOG_FILE` 指定现场目录。选取有足够历史基线的时段；红柳长观孔需起始日前 30 天。脚本输出点位状态、评级覆盖和请求次数，零个有效评级时返回失败状态。现场复核分为平台点号、历史完整性、样本计算和 DSH 授权制品四项。
 
 ### 静态重构本地复验记录（2026-12-17）
 

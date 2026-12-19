@@ -1,11 +1,10 @@
-import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createDataRuntime } from '../../../control-platform-access/src/services/data.mjs'
 import { createQueryCatalog } from '../../../control-platform-access/src/integration/webapi/catalog.mjs'
-import { WaterHazardAPIError, waterHazardDataError, type WaterHazardReadRequest } from '../../src/services/roof-water-warning/dynamic-assessment.ts'
+import { readWaterHazardRows, type WaterHazardRead } from '../../src/services/roof-water-warning/dynamic-assessment.ts'
 process.env.QUERY_DOMAINS_FILE = fileURLToPath(new URL('../../../query/answers/domains.yaml', import.meta.url))
 
-/** 测试仍使用原上游夹具，但执行真实 data-access 动作、快照和导出契约。 */
+/** 执行真实的数据接入动作，在进程内返回与 execute 一样的全量响应。 */
 export function fixtureDataAccess(fetcher: typeof fetch, baseUrl = 'http://fixture') {
   const base = createQueryCatalog()
   const catalog = {
@@ -53,54 +52,21 @@ export function fixtureDataAccess(fetcher: typeof fetch, baseUrl = 'http://fixtu
       }
     },
   }
-  const snapshots = new Map<string, any>()
-  const channel = {
-    project(result: any, source: any) {
-      const dataRef = randomUUID()
-      const rows = Array.isArray(result.rows) ? result.rows : []
-      const snapshot = {
-        ...result,
-        snapshotVersion: 2,
-        source,
-        generatedAt: new Date().toISOString(),
-        rows,
-      }
-      snapshots.set(dataRef, snapshot)
-      return {
-        ...result,
-        dataRef,
-        returned: rows.length ? Math.min(10, rows.length) : 0,
-        rows: rows.slice(0, 10),
-        source,
-      }
+  return createDataRuntime({
+    catalog: catalog as any,
+    channel: {
+      project(result: Record<string, unknown>, source: unknown) {
+        return { ...result, source }
+      },
     },
-    read(id: string) {
-      const snapshot = snapshots.get(id)
-      if (!snapshot) throw new Error('无效的查询结果引用')
-      return snapshot
-    },
-  }
-  const answers = createDataRuntime({ catalog: catalog as any, channel: channel as any })
-  return { answers, channel }
+  })
 }
 
-/** 纯业务函数使用内存快照；组合测试则走公开服务和真实制品导出。 */
-export function fixtureReader(
-  fixture: ReturnType<typeof fixtureDataAccess>,
-  request: WaterHazardReadRequest,
-) {
-  return (async () => {
-    const result: any = await fixture.answers.queryDomain(request.domain, request.action, request.params)
-    if (result?.error) throw waterHazardDataError(request.path, result)
-    const total = Number(result.total)
-    const complete = result.source?.complete === true && result.truncated !== true
-    if (!complete) {
-      if (request.interval && total > 0) return { rows: [], total }
-      throw new WaterHazardAPIError(`${request.path} 数据不完整`)
-    }
-    if (total === 0) return { rows: [], total: 0 }
-    const snapshot = fixture.channel.read(result.dataRef)
-    if (snapshot.rows.length !== total) throw new Error(`${request.path} 快照行数不一致`)
-    return { rows: snapshot.rows, total }
-  })()
+export function fixtureReader(fixture: ReturnType<typeof fixtureDataAccess>): WaterHazardRead {
+  return async (request, signal) => {
+    signal.throwIfAborted()
+    const result = await fixture.queryDomain(request.domain, request.action, request.params)
+    signal.throwIfAborted()
+    return readWaterHazardRows(request.path, result)
+  }
 }

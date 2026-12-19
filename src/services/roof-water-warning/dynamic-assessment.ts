@@ -1,9 +1,7 @@
 import type { Execution } from '../../../../../shared/plugin-contract.ts'
 import { authorizeTool } from '../../../../../shared/runtime/authorization.ts'
-import {
-  ROOF_METRIC_NAMES, monitoringSite, monitoringApis, monitoringWindows, WARNING_LEVEL_NAMES, type MonitoringPointConfig,
-  rainfallThresholds, inflowThresholds, drainageThresholds, boreholeThresholds, type Stage, type Table,
-} from './config.ts'
+import { ROOF_METRIC_NAMES, monitoringApis, WARNING_LEVEL_NAMES, type Stage, type Table } from './config.ts'
+import type { BoundPoint, DynamicAssessmentConfig, DynamicRules } from './mine-catalog.ts'
 
 // ============================================================
 // 一、动态评估数据类型
@@ -12,16 +10,13 @@ import {
 export type ApiRow = Record<string, unknown>
 export type Period = { start: string; end: string }
 
-type ApiTable = { path: string; rows: ApiRow[]; total: number }
 export type WaterHazardReadRequest = {
   domain: 'geology'
   action: string
   path: string
   params: Record<string, string | number | boolean>
-  /** 时间区间被截断时，由现有水害逻辑继续二分，不导出残缺快照。 */
-  interval?: boolean
 }
-export type WaterHazardRead = (request: WaterHazardReadRequest, signal: AbortSignal) => Promise<{ rows: ApiRow[]; total: number }>
+export type WaterHazardRead = (request: WaterHazardReadRequest, signal: AbortSignal) => Promise<ApiRow[]>
 
 export type MonitoringWindow = { period: Period; begin: number; lastDay: number; until: number; observedAt: number; today: string }
 
@@ -50,7 +45,7 @@ export type DailyWarningAssessment = WarningDecision & {
 
 type DailyBoreholeLevel = { min: number; max: number; last: number; time: string }
 
-export type MonitoringAssessment = { point: MonitoringPointConfig; reading: RealReading; days: DailyWarningAssessment[] }
+export type MonitoringAssessment = { point: BoundPoint; reading: RealReading; days: DailyWarningAssessment[] }
 
 export type DynamicAssessmentResult = {
   stage: Stage
@@ -62,11 +57,11 @@ export type DynamicAssessmentResult = {
 }
 
 // ============================================================
-// 二、管控平台数据访问、完整制品与来源授权
+// 二、管控平台数据访问与来源授权
 // ============================================================
 
 /** 只使用稳定错误码，不透传上游 SQL、异常文本或凭据。 */
-export function waterHazardDataError(path: string, result: any) {
+function waterHazardDataError(path: string, result: any) {
   const reason = result?.error === 'upstream_business_error'
     ? '业务请求失败'
     : result?.error === 'upstream_http_error' && Number.isInteger(result?.status)
@@ -81,75 +76,53 @@ export function waterHazardDataError(path: string, result: any) {
   return new WaterHazardAPIError(`${path} ${reason}`)
 }
 
+/** 行数由数据服务核对；水害侧只接收标记完整的行。 */
+export function readWaterHazardRows(path: string, result: any): ApiRow[] {
+  if (result?.error || result?.isError) throw waterHazardDataError(path, result)
+  if (result?.source?.complete !== true || result.truncated === true) {
+    throw new WaterHazardAPIError(`${path} 数据不完整`)
+  }
+  const rows = result.rows
+  if (!Array.isArray(rows)) {
+    throw new WaterHazardAPIError(`${path} 返回的数据列表格式错误`)
+  }
+  if (rows.some(row => row === null || typeof row !== 'object' || Array.isArray(row))) {
+    throw new WaterHazardAPIError(`${path} 返回的对象格式错误`)
+  }
+  return rows
+}
+
 /** 水害只通过公开服务取数；模型预览永不作为固定分析输入。 */
-export function createDataAccessReader(ctx: any, exec: Execution, session: string, tool: string) {
-  const service = ctx.coalApplication.services.forPlugin('water-hazard-assessment', exec.name)
+export function createDataAccessReader(ctx: any, exec: Execution, tool: string) {
+  const service = ctx.coalApplication.services.forPlugin('water-hazard-assessment', tool)
   const sources: {
     action: string
     path: string
     params: WaterHazardReadRequest['params']
     complete: boolean
-    artifact_id?: string
   }[] = []
   const sourceTools = new Set<string>()
   const pointIds = new Set<number>()
-  const apis = new Set<string>()
   let sequence = 0
-
-  const call = (serviceId: string, method: string, args: unknown, signal: AbortSignal) =>
-    service.call(serviceId, 1, method, args, {
-      ...exec,
-      signal,
-      callId: `${exec.callId}:water-hazard-assessment:${++sequence}:${method}`,
-    })
 
   const read: WaterHazardRead = async (request, signal) => {
     signal.throwIfAborted()
     sourceTools.add(`mcp__control-platform__${request.domain}`)
-    const source = { action: request.action, path: request.path, params: request.params, complete: false, artifact_id: undefined as string | undefined }
+    const source = { action: request.action, path: request.path, params: request.params, complete: false }
     sources.push(source)
-    const result = await call('control-platform-access.v1', 'execute', {
+    for (const id of String(request.params.pointIds ?? '').split(',').filter(Boolean).map(Number)) pointIds.add(id)
+    const result = await service.call('control-platform-access.v1', 1, 'execute', {
       tool: request.domain,
       arguments: { action: request.action, params: request.params },
-    }, signal)
-    if (result?.error || result?.isError) throw waterHazardDataError(request.path, result)
-    const total = parseRecordCount(result?.total, `${request.path} total`)
-    const recordPointIds = () => {
-      apis.add(request.path)
-      for (const id of String(request.params.pointIds ?? '').split(',').filter(Boolean).map(Number)) pointIds.add(id)
-    }
-    if (result?.source?.complete !== true || result?.truncated === true || result?.snapshotError) {
-      // 截断的历史分段由调用方缩短时间区间重取，残缺结果不登记制品。
-      if (request.interval && total > 0) {
-        recordPointIds()
-        return { rows: [], total }
-      }
-      throw new WaterHazardAPIError(`${request.path} 数据不完整`)
-    }
-    if (total === 0) {
-      source.complete = true
-      recordPointIds()
-      return { rows: [], total }
-    }
-    sourceTools.add('query_export_data')
-    const artifact = await call('query.v1', 'exportData', { data: result }, signal)
-    if (typeof artifact?.artifact_id !== 'string' || !artifact.artifact_id) {
-      throw new WaterHazardAPIError(`${request.path} 完整制品导出失败`)
-    }
-    const values: ApiRow[] = []
-    for await (const row of ctx.analysis.artifacts.rows(session, artifact.artifact_id, signal)) {
-      values.push(row)
-    }
-    if (values.length !== total) {
-      throw new WaterHazardAPIError(
-        `${request.path} 完整制品行数不一致（应有${total}条，取得${values.length}条）`,
-      )
-    }
-    source.artifact_id = artifact.artifact_id
+    }, {
+      ...exec,
+      signal,
+      callId: `${exec.callId}:water-hazard-assessment:${++sequence}:execute`,
+    })
+    signal.throwIfAborted()
+    const rows = readWaterHazardRows(request.path, result)
     source.complete = true
-    const validatedRows = validateApiRows(values, request.path)
-    recordPointIds()
-    return { rows: validatedRows, total }
+    return rows
   }
 
   async function authorize() {
@@ -161,8 +134,7 @@ export function createDataAccessReader(ctx: any, exec: Execution, session: strin
     return {
       system: 'control-platform',
       sourceTools: [tool, ...sourceTools],
-      source_ids: [...new Set(sources.flatMap(({ artifact_id }) => artifact_id ? [artifact_id] : []))],
-      apis: [...new Set([...apis, ...sources.map(({ path }) => path)])],
+      apis: [...new Set(sources.map(({ path }) => path))],
       data_access: [...new Set(sources.map(({ action }) => action))],
       pointIds: [...pointIds],
       requests: sources,
@@ -173,46 +145,16 @@ export function createDataAccessReader(ctx: any, exec: Execution, session: strin
   return { read, authorize, source }
 }
 
-/** 统一校验接口行数及格式；仅历史接口允许截断后分段重取。 */
-async function readMonitoringApi(
+function readMonitoringApi(
   readData: WaterHazardRead, kind: keyof typeof monitoringApis,
   params: WaterHazardReadRequest['params'], signal: AbortSignal,
-): Promise<ApiTable> {
+) {
   const { action, path } = monitoringApis[kind]
-  const interval = kind === 'raw' || kind === 'hourly'
-  const result = await readData({ domain: 'geology', action, path, params, interval }, signal)
-  const rows = validateApiRows(result.rows, path)
-  const total = parseRecordCount(result.total, 'total')
-  if (!interval && rows.length !== total) {
-    throw new WaterHazardAPIError(`${path} 数据不完整（应有${total}条，返回${rows.length}条）`)
-  }
-  return { path, rows, total }
-}
-
-async function readCompleteHistoryInterval(
-  readData: WaterHazardRead, kind: HistoryKind, pointIds: number[], begin: number, end: number, signal: AbortSignal,
-  split = false,
-): Promise<ApiRow[]> {
-  signal.throwIfAborted()
-  const table = await readMonitoringApi(readData, kind, { pointIds: pointIds.join(','), startTime: clock(begin), endTime: clock(end) }, signal)
-  if (table.rows.length > table.total) throw new WaterHazardAPIError(`${table.path} 返回条数超过 total`)
-  if (table.rows.length === table.total) {
-    if (split && table.rows.some(row => {
-      const stamp = parsedTime(kind === 'raw' ? row.ValueTime : row.StaTime)
-      return stamp.millis < begin || stamp.millis >= end
-    })) throw new WaterHazardAPIError('历史接口返回了请求分段之外的数据')
-    return table.rows
-  }
-  if (end - begin <= 1000) throw new WaterHazardAPIError(`${table.path} 一秒区间仍不完整`)
-  const middle = begin + Math.floor((end - begin) / 2000) * 1000
-  const left = await readCompleteHistoryInterval(readData, kind, pointIds, begin, middle, signal, true)
-  const right = await readCompleteHistoryInterval(readData, kind, pointIds, middle, end, signal, true)
-  if (left.length + right.length !== table.total) throw new WaterHazardAPIError('历史分段总数变化，无法确认完整性')
-  return [...left, ...right]
+  return readData({ domain: 'geology', action, path, params }, signal)
 }
 
 export async function* readDailyMonitoringHistory(
-  readData: WaterHazardRead, kind: HistoryKind, points: readonly MonitoringPointConfig[], begin: number, end: number, signal: AbortSignal,
+  readData: WaterHazardRead, kind: HistoryKind, points: readonly BoundPoint[], begin: number, end: number, signal: AbortSignal,
 ) {
   const bindings = new Map(points.map(point => [point.pointId, point]))
   const ids = [...bindings.keys()]
@@ -220,7 +162,10 @@ export async function* readDailyMonitoringHistory(
     const stop = Math.min(Math.floor(day / DAY) * DAY + DAY, end)
     const byPoint = new Map<number, HistoryData>(ids.map(id => [id, { samples: [] }]))
     try {
-      const rows = await readCompleteHistoryInterval(readData, kind, ids, day, stop, signal)
+      signal.throwIfAborted()
+      const rows = await readMonitoringApi(
+        readData, kind, { pointIds: ids.join(','), startTime: clock(day), endTime: clock(stop) }, signal,
+      )
       for (const row of rows) {
         const id = parsePointIdentifier(row.PointId, 'PointId')
         const binding = bindings.get(id)
@@ -284,19 +229,7 @@ export class WaterHazardAPIError extends Error {
   override name = 'WaterHazardAPIError'
 }
 
-export function validateApiRows(value: unknown, source: string): ApiRow[] {
-  if (!Array.isArray(value)) {
-    throw new WaterHazardAPIError(`${source} 返回的数据列表格式错误`)
-  }
-  return value.map(row => {
-    if (row === null || typeof row !== 'object' || Array.isArray(row)) {
-      throw new WaterHazardAPIError(`${source} 返回的对象格式错误`)
-    }
-    return row as ApiRow
-  })
-}
-
-export function parseRecordCount(value: unknown, field: string): number {
+function parsePointIdentifier(value: unknown, field: string): number {
   if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) {
     throw new WaterHazardAPIError(`缺少合法 ${field}`)
   }
@@ -304,15 +237,10 @@ export function parseRecordCount(value: unknown, field: string): number {
   if (!Number.isSafeInteger(result) || result < 0) {
     throw new WaterHazardAPIError(`缺少合法 ${field}`)
   }
-  return result
-}
-
-function parsePointIdentifier(value: unknown, field: string): number {
-  const id = parseRecordCount(value, field)
-  if (!id) {
+  if (result === 0) {
     throw new WaterHazardAPIError(`${field} 必须为正整数`)
   }
-  return id
+  return result
 }
 
 /** 接口中的数值允许十进制字符串，拒绝空白、布尔和非有限值。 */
@@ -360,35 +288,38 @@ function parsedTime(value: unknown) {
 
 const normalUnit = (value: unknown) => typeof value === 'string' ? value.trim().replace(/m3/g, 'm³') : ''
 const markedValid = (value: unknown) => [true, 1, '1', 'true'].includes(value as string | number | boolean)
+const sameId = (value: unknown, id: number) =>
+  value === id || (typeof value === 'string' && /^\d+$/.test(value) && Number(value) === id)
 
 export const monitoringError = (error: unknown) =>
-  error instanceof WaterHazardAPIError ? error.message : '平台查询或制品读取失败'
+  error instanceof WaterHazardAPIError ? error.message : '平台查询失败'
 
-export function matchPoint(binding: MonitoringPointConfig, entries: readonly ApiRow[]): boolean {
-  const matches = entries.filter(row => Number(row.PointId) === binding.pointId || row.Code === binding.code)
+export function matchPoint(binding: BoundPoint, entries: readonly ApiRow[]): boolean {
+  const matches = entries.filter(row => sameId(row.PointId, binding.pointId) ||
+    (sameId(row.UnitId, binding.unitId) && sameId(row.SubSysId, binding.subSysId) && row.Code === binding.code))
   if (matches.length !== 1) return false
   const [row] = matches
-  return Number(row.PointId) === binding.pointId && row.Code === binding.code && row.Name === binding.name &&
-    Number(row.UnitId) === monitoringSite.unitId && Number(row.SubSysId) === monitoringSite.subSysId &&
-    Number(row.ValueTypeId) === binding.valueTypeId && normalUnit(row.Unit) === binding.unit &&
+  return sameId(row.PointId, binding.pointId) && row.Code === binding.code && row.Name === binding.name &&
+    sameId(row.UnitId, binding.unitId) && sameId(row.SubSysId, binding.subSysId) &&
+    sameId(row.ValueTypeId, binding.valueTypeId) && normalUnit(row.Unit) === binding.unit &&
     (binding.metric !== 'drainage' || markedValid(row.IsSum))
 }
 
-function matchesSample(row: ApiRow, point: MonitoringPointConfig, realtime = false) {
-  return (row.UnitId == null && !realtime || Number(row.UnitId) === monitoringSite.unitId) &&
-    (row.SubSysId == null && !realtime || Number(row.SubSysId) === monitoringSite.subSysId) &&
+function matchesSample(row: ApiRow, point: BoundPoint, realtime = false) {
+  return (row.UnitId == null && !realtime || sameId(row.UnitId, point.unitId)) &&
+    (row.SubSysId == null && !realtime || sameId(row.SubSysId, point.subSysId)) &&
     (row.Code == null || row.Code === point.code) &&
-    (row.ValueTypeId == null || Number(row.ValueTypeId) === point.valueTypeId) &&
+    (row.ValueTypeId == null || sameId(row.ValueTypeId, point.valueTypeId)) &&
     (row.Unit == null && !realtime || normalUnit(row.Unit) === point.unit)
 }
 
-function valueOf(raw: unknown, point: MonitoringPointConfig) {
+function valueOf(raw: unknown, point: BoundPoint) {
   const value = parseMonitoringValue(raw)
   return value !== null && (point.metric === 'borehole' || value >= 0) ? value : null
 }
 
-export function realtimeReading(point: MonitoringPointConfig, rows: readonly ApiRow[], observedAt: number): RealReading {
-  const matches = rows.filter(row => Number(row.PointId) === point.pointId)
+export function realtimeReading(point: BoundPoint, rows: readonly ApiRow[], observedAt: number): RealReading {
+  const matches = rows.filter(row => sameId(row.PointId, point.pointId))
   const empty = { value: null, time: null, millis: null }
   if (!matches.length) return { ...empty, note: '实时接口未返回该点' }
   const [row] = matches
@@ -443,9 +374,11 @@ function levelLabel(reading?: DailyWarningAssessment) {
 // 四、降雨量异常检测
 // ============================================================
 
-const longestRainfallWindowHours = Math.max(...rainfallThresholds.map(([hours]) => hours))
-
-export function calculateRainfallWarning(day: number, window: MonitoringWindow, step: number, slots: ReadonlyMap<number, number>, issues: ReadonlyMap<number, string>): DailyWarningAssessment {
+export function calculateRainfallWarning(
+  day: number, window: MonitoringWindow, step: number, slots: ReadonlyMap<number, number>,
+  issues: ReadonlyMap<number, string>, thresholds: DynamicRules['rainfall'],
+): DailyWarningAssessment {
+  const longestRainfallWindowHours = thresholds[0][0]
   // 计算各结束时刻的连续累计雨量，任何缺测都会终止该窗口。
   const valid: DailyWarningAssessment[] = []
   const end = Math.min(day + DAY, window.until)
@@ -458,9 +391,9 @@ export function calculateRainfallWarning(day: number, window: MonitoringWindow, 
       const value = slots.get(stop - offset)
       if (value === undefined) break
       sum += value
-      if (rainfallThresholds.some(([hours]) => offset === hours * HOUR)) rain.set(offset / HOUR, sum)
+      if (thresholds.some(([hours]) => offset === hours * HOUR)) rain.set(offset / HOUR, sum)
     }
-    for (const [index, [hours, threshold]] of rainfallThresholds.entries()) {
+    for (const [index, [hours, threshold]] of thresholds.entries()) {
       const value = rain.get(hours)
       if (value !== undefined && value >= threshold) {
         valid.push({
@@ -484,13 +417,15 @@ export function calculateRainfallWarning(day: number, window: MonitoringWindow, 
 }
 
 async function analyzeRainfall(
-  readData: WaterHazardRead, point: MonitoringPointConfig, window: MonitoringWindow, incrementMinutes: number | null, signal: AbortSignal,
+  readData: WaterHazardRead, point: Extract<BoundPoint, { metric: 'rainfall' }>,
+  window: MonitoringWindow, thresholds: DynamicRules['rainfall'], signal: AbortSignal,
 ) {
   // -------------------- 步骤 1：确认增量采样周期 --------------------
-  if (!incrementMinutes || !Number.isInteger(incrementMinutes) || incrementMinutes < 1 || 60 % incrementMinutes !== 0) {
+  if (point.incrementMinutes === null) {
     return daysOf(window).map(day => missing(day, '降雨点历史采样周期与区间增量口径待现场确认'))
   }
-  const step = incrementMinutes * 60_000
+  const longestRainfallWindowHours = thresholds[0][0]
+  const step = point.incrementMinutes * 60_000
   const slots = new Map<number, number>()
   const rated: DailyWarningAssessment[] = []
   const issues = new Map<number, string>()
@@ -507,7 +442,7 @@ async function analyzeRainfall(
       }
     }
     // -------------------- 步骤 3：计算滚动雨量、候选等级和覆盖 --------------------
-    if (day >= window.begin) rated.push(calculateRainfallWarning(day, window, step, slots, issues))
+    if (day >= window.begin) rated.push(calculateRainfallWarning(day, window, step, slots, issues, thresholds))
     const retainFrom = Math.floor(day / DAY) * DAY + DAY - longestRainfallWindowHours * HOUR
     for (const time of slots.keys()) {
       if (time < retainFrom) slots.delete(time)
@@ -516,7 +451,9 @@ async function analyzeRainfall(
       if (date < day) issues.delete(date)
     }
   }
-  if (rated.length === 0 || rated.at(-1)!.day < window.lastDay) rated.push(calculateRainfallWarning(window.lastDay, window, step, slots, issues))
+  if (rated.length === 0 || rated.at(-1)!.day < window.lastDay) {
+    rated.push(calculateRainfallWarning(window.lastDay, window, step, slots, issues, thresholds))
+  }
   return rated
 }
 
@@ -524,43 +461,47 @@ async function analyzeRainfall(
 // 五、涌水量异常检测
 // ============================================================
 
-export function scoreInflow(volume24hM3: number, baselineDailyVolumeM3: number): WarningLevel {
+export function scoreInflow(observedVolumeM3: number, baselineVolumeM3: number, thresholds: readonly number[]): WarningLevel {
   // 用交叉乘积比较，避免先计算百分比在临界值附近产生舍入误差。
-  return inflowThresholds.filter(percent => volume24hM3 * 100 >= baselineDailyVolumeM3 * (100 + percent)).length as WarningLevel
+  return thresholds.filter(percent => observedVolumeM3 * 100 >= baselineVolumeM3 * (100 + percent)).length as WarningLevel
 }
 
-export function calculateInflowWarning(day: number, count: number, hourlyVolumesM3: ReadonlyMap<number, number>, issues: ReadonlyMap<number, string>): DailyWarningAssessment {
+export function calculateInflowWarning(
+  day: number, count: number, hourlyVolumesM3: ReadonlyMap<number, number>, issues: ReadonlyMap<number, string>,
+  { hours, baselineDays, thresholds }: DynamicRules['inflow'],
+): DailyWarningAssessment {
+  const baselineHours = baselineDays * DAY / HOUR
   const valid: DailyWarningAssessment[] = []
   let coveredWindows = 0
   let zeroBaseline = false
   let observed: DailyWarningAssessment | undefined
   for (let i = 1; i <= count; i++) {
-    // 必须取得连续小时体积，最近24小时与前7天基线使用不重叠的窗口。
+    // 观测窗口和历史基线不重叠；比较相同时长的体积。
     const stop = day + i * HOUR
-    const start = stop - monitoringWindows.inflowHours * HOUR - monitoringWindows.inflowBaselineDays * DAY
+    const start = stop - (hours + baselineHours) * HOUR
     const volumes: number[] = []
     for (let hour = stop - HOUR; hour >= start; hour -= HOUR) {
       const value = hourlyVolumesM3.get(hour)
       if (value === undefined) break
       volumes.push(value)
     }
-    if (volumes.length < monitoringWindows.inflowHours) continue
-    const volume24hM3 = volumes.slice(0, monitoringWindows.inflowHours).reduce((sum, volume) => sum + volume, 0)
-    if (!Number.isFinite(volume24hM3)) continue
-    observed = { day, value: volume24hM3, window: span(stop - monitoringWindows.inflowHours * HOUR, stop), status: 'unavailable', coverageComplete: false, note: '' }
-    if (volumes.length !== monitoringWindows.inflowHours + monitoringWindows.inflowBaselineDays * DAY / HOUR) continue
-    const baselineDailyVolumeM3 = volumes.slice(monitoringWindows.inflowHours).reduce((sum, volume) => sum + volume, 0) / monitoringWindows.inflowBaselineDays
-    if (!Number.isFinite(baselineDailyVolumeM3)) continue
+    if (volumes.length < hours) continue
+    const volume = volumes.slice(0, hours).reduce((sum, value) => sum + value, 0)
+    if (!Number.isFinite(volume)) continue
+    observed = { day, value: volume, window: span(stop - hours * HOUR, stop), status: 'unavailable', coverageComplete: false, note: '' }
+    if (volumes.length !== hours + baselineHours) continue
+    const baseline = volumes.slice(hours).reduce((sum, value) => sum + value, 0) / (baselineHours / hours)
+    if (!Number.isFinite(baseline)) continue
     coveredWindows++
-    if (baselineDailyVolumeM3 === 0) {
+    if (baseline === 0) {
       zeroBaseline = true
-      observed.baseline = baselineDailyVolumeM3
+      observed.baseline = baseline
       continue
     }
     valid.push({
-      day, value: volume24hM3, baseline: baselineDailyVolumeM3, change: (volume24hM3 / baselineDailyVolumeM3 - 1) * 100,
-      status: 'rated', allWindowsRated: true, level: scoreInflow(volume24hM3, baselineDailyVolumeM3),
-      window: span(stop - monitoringWindows.inflowHours * HOUR, stop), coverageComplete: true, note: '',
+      day, value: volume, baseline, change: (volume / baseline - 1) * 100,
+      status: 'rated', allWindowsRated: true, level: scoreInflow(volume, baseline, thresholds),
+      window: span(stop - hours * HOUR, stop), coverageComplete: true, note: '',
     })
   }
   const issue = [...new Set([...issues.values()])].join('；')
@@ -570,7 +511,7 @@ export function calculateInflowWarning(day: number, count: number, hourlyVolumes
   result.note = [
     `可判定整点 ${valid.length}/${count}`,
     count === 0 ? '当日尚无完整小时' : '',
-    valid.length < count ? `需连续取得本期${monitoringWindows.inflowHours}小时和此前${monitoringWindows.inflowBaselineDays}天的有效小时数据` : '',
+    valid.length < count ? `需连续取得本期${hours}小时和此前${baselineDays}天的有效小时数据` : '',
     zeroBaseline ? '部分或全部窗口的基线为0，无法计算增幅' : '',
     issue,
   ].filter(Boolean).join('；')
@@ -578,11 +519,11 @@ export function calculateInflowWarning(day: number, count: number, hourlyVolumes
 }
 
 // 小时均值以 m³/min 给出，乘 60 后为该小时体积。
-async function analyzeInflow(readData: WaterHazardRead, point: MonitoringPointConfig, window: MonitoringWindow, signal: AbortSignal) {
+async function analyzeInflow(readData: WaterHazardRead, point: BoundPoint, window: MonitoringWindow, rules: DynamicRules['inflow'], signal: AbortSignal) {
   const hourlyVolumesM3 = new Map<number, number>()
   const issues = new Map<number, string>()
   const rated: DailyWarningAssessment[] = []
-  const requiredHistoryMs = monitoringWindows.inflowHours * HOUR + monitoringWindows.inflowBaselineDays * DAY
+  const requiredHistoryMs = rules.hours * HOUR + rules.baselineDays * DAY
   // -------------------- 步骤 1：获取小时统计并换算涌水体积（m³） --------------------
   for await (const { day, byPoint } of readDailyMonitoringHistory(readData, 'hourly', [point], window.begin - requiredHistoryMs, window.until, signal)) {
     const { samples, issue } = byPoint.get(point.pointId)!
@@ -591,13 +532,17 @@ async function analyzeInflow(readData: WaterHazardRead, point: MonitoringPointCo
       if (sample.value !== null) hourlyVolumesM3.set(sample.millis, sample.value * 60)
     }
     // -------------------- 步骤 2：计算24小时涌水量、此前7天基线与增幅等级 --------------------
-    if (day >= window.begin) rated.push(calculateInflowWarning(day, elapsedHours(day, window), hourlyVolumesM3, issues))
-    const used = day - requiredHistoryMs
-    issues.delete(used)
-    for (let hour = used; hour < used + DAY; hour += HOUR) hourlyVolumesM3.delete(hour)
+    if (day >= window.begin) rated.push(calculateInflowWarning(day, elapsedHours(day, window), hourlyVolumesM3, issues, rules))
+    const retainFrom = Math.floor(day / DAY) * DAY + DAY - requiredHistoryMs
+    for (const hour of hourlyVolumesM3.keys()) {
+      if (hour < retainFrom) hourlyVolumesM3.delete(hour)
+    }
+    for (const issueDay of issues.keys()) {
+      if (Math.floor(issueDay / DAY) * DAY + DAY <= retainFrom) issues.delete(issueDay)
+    }
   }
   if (rated.length === 0 || rated.at(-1)!.day < window.lastDay) {
-    rated.push(calculateInflowWarning(window.lastDay, elapsedHours(window.lastDay, window), hourlyVolumesM3, issues))
+    rated.push(calculateInflowWarning(window.lastDay, elapsedHours(window.lastDay, window), hourlyVolumesM3, issues, rules))
   }
   return rated
 }
@@ -606,11 +551,14 @@ async function analyzeInflow(readData: WaterHazardRead, point: MonitoringPointCo
 // 六、排水量异常检测
 // ============================================================
 
-export function scoreDrainage(dailyVolumeM3: number): WarningLevel {
-  return drainageThresholds.filter(threshold => dailyVolumeM3 > threshold).length as WarningLevel
+export function scoreDrainage(dailyVolumeM3: number, thresholds: readonly number[]): WarningLevel {
+  return thresholds.filter(threshold => dailyVolumeM3 > threshold).length as WarningLevel
 }
 
-export function calculateDrainageWarning(day: number, samples: readonly Sample[], issue: string | undefined, window: MonitoringWindow, realtime: RealReading): DailyWarningAssessment {
+export function calculateDrainageWarning(
+  day: number, samples: readonly Sample[], issue: string | undefined, window: MonitoringWindow,
+  realtime: RealReading, thresholds: readonly number[],
+): DailyWarningAssessment {
   // 只使用完整小时统计，当前日另纳入已取得的有效实时累计。
   const hours = samples.filter((sample): sample is Sample & { value: number } => sample.value !== null && sample.millis + HOUR <= window.until)
   const values = hours.map(sample => sample.value)
@@ -621,7 +569,7 @@ export function calculateDrainageWarning(day: number, samples: readonly Sample[]
     return missing(day, issue ?? '无有效日排水累计值')
   }
   const value = Math.max(...observations)
-  const level = scoreDrainage(value)
+  const level = scoreDrainage(value, thresholds)
   const lastHour = hours.at(-1)
   const laggingRealtime = current !== null && lastHour && realtime.millis !== null && realtime.millis < lastHour.millis + HOUR
   const ordered = laggingRealtime ? values : observations
@@ -642,13 +590,15 @@ export function calculateDrainageWarning(day: number, samples: readonly Sample[]
   }
 }
 
-async function analyzeDrainage(readData: WaterHazardRead, point: MonitoringPointConfig, window: MonitoringWindow, realtime: RealReading, signal: AbortSignal) {
+async function analyzeDrainage(
+  readData: WaterHazardRead, point: BoundPoint, window: MonitoringWindow, realtime: RealReading, thresholds: readonly number[], signal: AbortSignal,
+) {
   const rated: DailyWarningAssessment[] = []
   // -------------------- 步骤 1：读取小时累计最大值 --------------------
   for await (const { day, byPoint } of readDailyMonitoringHistory(readData, 'hourly', [point], window.begin, window.until, signal)) {
     const { samples, issue } = byPoint.get(point.pointId)!
     // -------------------- 步骤 2：结合实时值检查累计序列并判定日等级 --------------------
-    rated.push(calculateDrainageWarning(day, samples, issue, window, realtime))
+    rated.push(calculateDrainageWarning(day, samples, issue, window, realtime, thresholds))
   }
   if (rated.length === 0 || rated.at(-1)!.day < window.lastDay) rated.push(missing(window.lastDay, '当日尚无可评估时段'))
   return rated
@@ -658,20 +608,23 @@ async function analyzeDrainage(readData: WaterHazardRead, point: MonitoringPoint
 // 七、长观孔水位异常检测
 // ============================================================
 
-export function scoreWaterLevel(dropM: number, baselineRangeM: number): WarningLevel {
-  return boreholeThresholds.filter(([multiple, minimum]) =>
+export function scoreWaterLevel(dropM: number, baselineRangeM: number, thresholds: DynamicRules['borehole']['thresholds']): WarningLevel {
+  return thresholds.filter(([multiple, minimum]) =>
     dropM >= minimum && dropM >= Number((multiple * baselineRangeM).toFixed(9))).length as WarningLevel
 }
 
-export function calculateBoreholeWaterLevelWarning(day: number, history: ReadonlyMap<number, DailyBoreholeLevel>, issues: ReadonlyMap<number, string>): DailyWarningAssessment {
+export function calculateBoreholeWaterLevelWarning(
+  day: number, history: ReadonlyMap<number, DailyBoreholeLevel>, issues: ReadonlyMap<number, string>,
+  { baselineDays, thresholds }: DynamicRules['borehole'],
+): DailyWarningAssessment {
   const current = history.get(day)
   const previous = history.get(day - DAY)
-  const baseline = [...history].filter(([date]) => date >= day - monitoringWindows.boreholeBaselineDays * DAY && date < day).map(([, values]) => values)
-  if (!current || !previous || baseline.length !== monitoringWindows.boreholeBaselineDays) {
+  const baseline = [...history].filter(([date]) => date >= day - baselineDays * DAY && date < day).map(([, values]) => values)
+  if (!current || !previous || baseline.length !== baselineDays) {
     const problems = [...new Set(issues.values())]
     return {
       ...missing(day, [
-        `前${monitoringWindows.boreholeBaselineDays}天有效观测 ${baseline.length}/${monitoringWindows.boreholeBaselineDays} 日`,
+        `前${baselineDays}天有效观测 ${baseline.length}/${baselineDays} 日`,
         !current ? '当日无有效水位' : '',
         !previous ? '前一日无有效水位' : '',
         ...problems,
@@ -684,18 +637,21 @@ export function calculateBoreholeWaterLevelWarning(day: number, history: Readonl
   const baselineRangeM = Number((Math.max(...baseline.map(row => row.max)) - Math.min(...baseline.map(row => row.min))).toFixed(9))
   return {
     day, value: current.last, baseline: baselineRangeM, change: dropM, window: `${previous.time} 至 ${current.time}`,
-    status: 'rated', allWindowsRated: true, level: scoreWaterLevel(dropM, baselineRangeM), coverageComplete: true,
-    note: `相邻自然日末值降幅，前${monitoringWindows.boreholeBaselineDays}个自然日最大变幅为基线`,
+    status: 'rated', allWindowsRated: true, level: scoreWaterLevel(dropM, baselineRangeM, thresholds), coverageComplete: true,
+    note: `相邻自然日末值降幅，前${baselineDays}个自然日最大变幅为基线`,
   }
 }
 
-async function analyzeBoreholeWaterLevel(readData: WaterHazardRead, points: MonitoringPointConfig[], window: MonitoringWindow, signal: AbortSignal) {
+async function analyzeBoreholeWaterLevel(
+  readData: WaterHazardRead, points: BoundPoint[], window: MonitoringWindow, rules: DynamicRules['borehole'], signal: AbortSignal,
+) {
   // 每个观测孔的历史、缺项与评级保存在同一个对象，批量读取时保持各孔独立。
   const assessments = new Map(points.map(point => [point.pointId, {
     history: new Map<number, DailyBoreholeLevel>(), issues: new Map<number, string>(), days: [] as DailyWarningAssessment[],
   }]))
   // -------------------- 步骤 1：批量读取全体已核验长观孔历史 --------------------
-  for await (const { day, byPoint } of readDailyMonitoringHistory(readData, 'raw', points, window.begin - monitoringWindows.boreholeBaselineDays * DAY, window.until, signal)) {
+  const baselineMs = rules.baselineDays * DAY
+  for await (const { day, byPoint } of readDailyMonitoringHistory(readData, 'raw', points, window.begin - baselineMs, window.until, signal)) {
     for (const point of points) {
       const { samples, issue } = byPoint.get(point.pointId)!
       const { history, issues, days } = assessments.get(point.pointId)!
@@ -710,13 +666,15 @@ async function analyzeBoreholeWaterLevel(readData: WaterHazardRead, points: Moni
       if (daily) history.set(day, daily)
       if (issue) issues.set(day, issue)
       // -------------------- 步骤 2：逐孔比较相邻日末值与前30日基线 --------------------
-      if (day >= window.begin) days.push(calculateBoreholeWaterLevelWarning(day, history, issues))
-      history.delete(day - monitoringWindows.boreholeBaselineDays * DAY)
-      issues.delete(day - monitoringWindows.boreholeBaselineDays * DAY)
+      if (day >= window.begin) days.push(calculateBoreholeWaterLevelWarning(day, history, issues, rules))
+      history.delete(day - baselineMs)
+      issues.delete(day - baselineMs)
     }
   }
   for (const { history, issues, days } of assessments.values()) {
-    if (days.length === 0 || days.at(-1)!.day < window.lastDay) days.push(calculateBoreholeWaterLevelWarning(window.lastDay, history, issues))
+    if (days.length === 0 || days.at(-1)!.day < window.lastDay) {
+      days.push(calculateBoreholeWaterLevelWarning(window.lastDay, history, issues, rules))
+    }
   }
   return assessments
 }
@@ -726,15 +684,18 @@ async function analyzeBoreholeWaterLevel(readData: WaterHazardRead, points: Moni
 // ============================================================
 
 export async function analyzeDynamicWarnings(
-  readData: WaterHazardRead, workface: string, start: string, end: string, signal: AbortSignal,
-  { now = Date.now(), rainfallIncrementMinutes = monitoringSite.rainfallIncrementMinutes } = {},
+  readData: WaterHazardRead, { points: configuredPoints, rules }: DynamicAssessmentConfig,
+  start: string, end: string, signal: AbortSignal, { now = Date.now() } = {},
 ): Promise<DynamicAssessmentResult> {
   const stage = '动态指标'
   signal.throwIfAborted()
   const unavailable = (status: Stage['status'], reason: string): DynamicAssessmentResult =>
     ({ stage: { stage, status, reason }, tables: [], ratedCount: 0, assessments: [] })
-  if (!monitoringSite.workfaces.includes(workface)) {
-    return unavailable('未执行', `工作面 ${workface} 未配置${monitoringSite.name}全矿动态监测`)
+  if (!configuredPoints.length) {
+    return unavailable('未执行', '工作面未配置动态监测')
+  }
+  if (configuredPoints.some(point => rules[point.metric] === undefined)) {
+    return unavailable('未执行', '工作面的已配置测点缺少对应的动态判据')
   }
   // -------------------- 步骤 1：校验分析周期 --------------------
   let window: MonitoringWindow
@@ -744,20 +705,24 @@ export async function analyzeDynamicWarnings(
     return unavailable('失败', error instanceof Error ? error.message : '动态周期无效')
   }
   // -------------------- 步骤 2：核验目录及批量读取实时点值 --------------------
-  let catalogue: ApiRow[]
-  try {
-    catalogue = (await readMonitoringApi(readData, 'points', { subSysId: monitoringSite.subSysId }, signal)).rows
-  } catch (error) {
-    signal.throwIfAborted()
-    return unavailable('失败', `测点目录读取失败：${monitoringError(error)}`)
+  const catalogues = new Map<number, ApiRow[]>()
+  const catalogueIssues = new Map<number, string>()
+  for (const subSysId of new Set(configuredPoints.map(point => point.subSysId))) {
+    try {
+      catalogues.set(subSysId, await readMonitoringApi(readData, 'points', { subSysId }, signal))
+    } catch (error) {
+      signal.throwIfAborted()
+      catalogueIssues.set(subSysId, `测点目录读取失败：${monitoringError(error)}`)
+    }
   }
-  const points = monitoringSite.points.filter(point => matchPoint(point, catalogue))
+  if (!catalogues.size) return unavailable('失败', [...new Set(catalogueIssues.values())].join('；'))
+  const points = configuredPoints.filter(point => matchPoint(point, catalogues.get(point.subSysId) ?? []))
   const matched = new Set(points.map(point => point.pointId))
   let latest: ApiRow[] = []
   let realtimeIssue: string | undefined
   if (points.length) {
     try {
-      latest = (await readMonitoringApi(readData, 'realtime', { pointIds: points.map(point => point.pointId).join(',') }, signal)).rows
+      latest = await readMonitoringApi(readData, 'realtime', { pointIds: points.map(point => point.pointId).join(',') }, signal)
       if (latest.some(row => !matched.has(Number(row.PointId)))) {
         realtimeIssue = '实时接口返回了未请求的点号'
         latest = []
@@ -767,25 +732,27 @@ export async function analyzeDynamicWarnings(
       realtimeIssue = monitoringError(error)
     }
   }
-  const readings = new Map<number, RealReading>(monitoringSite.points.map(point => [point.pointId,
+  const readings = new Map<number, RealReading>(configuredPoints.map(point => [point.pointId,
     !matched.has(point.pointId) || realtimeIssue
-      ? { value: null, time: null, millis: null, note: realtimeIssue ?? '测点绑定未通过目录校验' }
+      ? { value: null, time: null, millis: null, note: catalogueIssues.get(point.subSysId) ?? realtimeIssue ?? '测点绑定未通过目录校验' }
       : realtimeReading(point, latest, window.observedAt),
   ]))
 
   // -------------------- 步骤 3：四类指标独立分析，长观孔共享批量历史请求 --------------------
-  const boreholes = analyzeBoreholeWaterLevel(readData, points.filter(point => point.metric === 'borehole'), window, signal)
-  const results = await Promise.all(monitoringSite.points.map(async point => {
+  const boreholePoints = points.filter(point => point.metric === 'borehole')
+  const boreholes = boreholePoints.length ? analyzeBoreholeWaterLevel(readData, boreholePoints, window, rules.borehole!, signal) : undefined
+  const results = await Promise.all(configuredPoints.map(async point => {
     const reading = readings.get(point.pointId)!
     let days: DailyWarningAssessment[]
     if (!matched.has(point.pointId)) {
-      days = daysOf(window).map(day => missing(day, '测点目录缺少匹配的矿井、子系统、点号、编码、名称、类型、单位或累计属性'))
+      const reason = catalogueIssues.get(point.subSysId) ?? '测点目录缺少匹配的矿井、子系统、点号、编码、名称、类型、单位或累计属性'
+      days = daysOf(window).map(day => missing(day, reason))
     } else {
       switch (point.metric) {
-        case 'rainfall': days = await analyzeRainfall(readData, point, window, rainfallIncrementMinutes, signal); break
-        case 'inflow': days = await analyzeInflow(readData, point, window, signal); break
-        case 'drainage': days = await analyzeDrainage(readData, point, window, reading, signal); break
-        case 'borehole': days = (await boreholes).get(point.pointId)!.days; break
+        case 'rainfall': days = await analyzeRainfall(readData, point, window, rules.rainfall!, signal); break
+        case 'inflow': days = await analyzeInflow(readData, point, window, rules.inflow!, signal); break
+        case 'drainage': days = await analyzeDrainage(readData, point, window, reading, rules.drainage!, signal); break
+        case 'borehole': days = (await boreholes)!.get(point.pointId)!.days; break
       }
     }
     return { point, reading, days }
@@ -796,7 +763,7 @@ export async function analyzeDynamicWarnings(
   const complete = results.every(({ days }) => days.every(hasCompleteWarningAssessment))
   const hasEvidence = results.some(({ reading, days }) => reading.value !== null || days.some(day => day.value !== undefined))
   const missingPoints = results.filter(({ days }) => days.some(day => !hasCompleteWarningAssessment(day))).length
-  const detail = (point: MonitoringPointConfig, item?: DailyWarningAssessment) => ({
+  const detail = (point: BoundPoint, item?: DailyWarningAssessment) => ({
     时段: item?.window ?? null,
     计算值: item?.value ?? null,
     计算单位: item?.value === undefined ? null : point.metric === 'inflow' ? 'm³' : point.unit,
@@ -806,8 +773,9 @@ export async function analyzeDynamicWarnings(
     预警等级: levelLabel(item),
     说明: item?.note ?? null,
   })
-  const identity = (point: MonitoringPointConfig) => ({
+  const identity = (point: BoundPoint) => ({
     监测指标: ROOF_METRIC_NAMES[point.metric], 监测点: point.name, 点号: point.pointId,
+    测点归属: point.scope === 'mine' ? '矿井公共测点' : '工作面测点',
   })
   const summaryRows = results.map(({ point, reading, days }) => ({
     ...identity(point),

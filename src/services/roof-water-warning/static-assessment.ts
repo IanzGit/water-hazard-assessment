@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
 import { setImmediate as yieldTurn } from 'node:timers/promises'
 import {
-  fractureFormulaConfig, gridLimits, levelNames, staticConfig, staticFiles, workfaceCodePattern,
-  type MiningAdvanceMapping, type WorkfaceConfig, type ProtectionObject, type XY, type Bounds,
+  gridLimits, levelNames, workfaceCodePattern, type XY, type Bounds,
   type GridLayout, type MapKind, type ZoneLevel, type GeometryJudgment, type Stage, type Table, type Row,
 } from './config.ts'
+import {
+  resolveCatalogCsv, type MiningAdvanceMapping, type WorkfaceConfig, type ProtectionObject,
+  type SeamConfig, type StaticAssessmentConfig,
+} from './mine-catalog.ts'
 
 // ============================================================
 // 一、静态评估相关数据类型
@@ -27,8 +29,7 @@ export type StaticData = {
   issues: string[]
 }
 
-type StaticConfig = typeof staticConfig
-type Seam = StaticConfig['seams'][string]
+type Seam = SeamConfig
 type RichnessModel = ReturnType<typeof createWaterRichnessInterpolationModel>
 export type ProtectionMargin = {
   object: ProtectionObject
@@ -165,15 +166,16 @@ function unique<T>(values: T[], name: string) {
 }
 
 /** 四类 CSV 独立读取和校验，异常只影响依赖该文件的计算。 */
-async function readStaticData(directory: string, thicknessFile: string | undefined, signal: AbortSignal): Promise<StaticData> {
+async function readStaticData(
+  directory: string, workface: string, { files, boundaryFile, workface: workfaceConfig }: StaticAssessmentConfig, signal: AbortSignal,
+): Promise<StaticData> {
   const sources: CsvSource[] = []
   const issues: string[] = []
   async function read(file: string, fields: string[]) {
     signal.throwIfAborted()
-    if (file !== basename(file) || !file.endsWith('.csv')) throw new Error('静态数据文件名配置无效')
     let value: Buffer
     try {
-      value = await readFile(join(directory, file), { signal })
+      value = await readFile(await resolveCatalogCsv(directory, file), { signal })
     } catch (error) {
       signal.throwIfAborted()
       throw new Error((error as NodeJS.ErrnoException).code === 'ENOENT' ? `缺少本地 CSV ${file}` : `无法读取本地 CSV ${file}`)
@@ -193,10 +195,10 @@ async function readStaticData(directory: string, thicknessFile: string | undefin
 
   // 井田边界与工作面边界按原表序号校验，工作面允许多个独立外环作为底图。
   try {
-    mine = boundary(await read(staticFiles.boundary, ['点号', 'X', 'Y']), '点号')
+    mine = boundary(await read(files.boundary, ['点号', 'X', 'Y']), '点号')
   } catch (error) { recordIssue('井田边界', error) }
-  try {
-    const rows = await read(staticFiles.faces, ['工作面编号', '顶点序号', 'X', 'Y'])
+  async function readBoundaries(file: string): Promise<WorkfaceBoundaries> {
+    const rows = await read(file, ['工作面编号', '顶点序号', 'X', 'Y'])
     const valid: { id: string; boundary: XY[] }[] = []
     const invalid = new Map<string, string>()
     const groups = new Map<string, CsvRow[]>()
@@ -230,12 +232,29 @@ async function readStaticData(directory: string, thicknessFile: string | undefin
         invalid.set(id, (error as Error).message)
       }
     }
-    workfaces = { valid, invalid }
+    return { valid, invalid }
+  }
+  try {
+    workfaces = await readBoundaries(files.faces)
   } catch (error) { recordIssue('工作面边界', error) }
+  if (boundaryFile && boundaryFile !== files.faces) {
+    workfaces ??= { valid: [], invalid: new Map() }
+    workfaces.valid = workfaces.valid.filter(item => item.id !== workface)
+    workfaces.invalid.delete(workface)
+    try {
+      const target = await readBoundaries(boundaryFile)
+      const rings = target.valid.filter(item => item.id === workface)
+      if (!rings.length) workfaces.invalid.set(workface, target.invalid.get(workface) ?? '独立边界资料缺少目标工作面')
+      workfaces.valid.push(...rings)
+    } catch (error) {
+      recordIssue('独立工作面边界', error)
+      workfaces.invalid.set(workface, '独立边界资料不可用')
+    }
+  }
 
   // 单位涌水量：校验样点编号、坐标和非负数值。
   try {
-    const rows = await read(staticFiles.richness, ['编号', 'X', 'Y', 'q'])
+    const rows = await read(files.richness, ['编号', 'X', 'Y', 'q'])
     samples = rows.map(row => {
       // 本文件 X 为纵坐标（北），Y 为横坐标（东），与两份边界文件的列名相反。
       const [x, y] = coord(row, 'Y', 'X')
@@ -252,9 +271,9 @@ async function readStaticData(directory: string, thicknessFile: string | undefin
   }
 
   // 回采进尺与煤厚：仅在目标工作面配置了文件时读取。
-  if (thicknessFile !== undefined) {
+  if (workfaceConfig) {
     try {
-      const rows = await read(thicknessFile, ['回采进尺(m)', '位置横坐标Y', '煤厚/采高(m)'])
+      const rows = await read(workfaceConfig.thicknessFile, ['回采进尺(m)', '位置横坐标Y', '煤厚/采高(m)'])
       thickness = rows.map(row => {
         const progress = numberAt(row, '回采进尺(m)')
         const thickness = numberAt(row, '煤厚/采高(m)')
@@ -745,7 +764,7 @@ const spherical = (distance: number, p: number[]) =>
     ? p[0] * ((1.5 * distance) / p[1] - 0.5 * (distance / p[1]) ** 3) + p[2]
     : p[0] + p[2]
 
-export function fitVariogram(points: SpatialPoint[], bins = staticConfig.interpolation.variogramBins): number[] {
+export function fitVariogram(points: SpatialPoint[], bins: number): number[] {
   const distances: number[] = []
   const variances: number[] = []
   for (let i = 0; i < points.length; i++) {
@@ -889,9 +908,12 @@ export function calculateProtectionMargin(object: ProtectionObject, controllingH
 }
 
 /** 方案 A：试算时局部煤厚同时用于采厚与所需保护层；经验公式不可外推。 */
-export function calculateFractureHeight(thicknessM: number, seam: Seam, workfaceConfig: WorkfaceConfig): FractureResult | undefined {
-  if (!Number.isFinite(thicknessM) || thicknessM < fractureFormulaConfig.minimum || thicknessM > fractureFormulaConfig.maximum) return
-  const empiricalHeightM = fractureFormulaConfig.factor * (thicknessM < fractureFormulaConfig.split ? Math.sqrt(thicknessM) : thicknessM) + fractureFormulaConfig.offset
+export function calculateFractureHeight(
+  thicknessM: number, seam: Seam, workfaceConfig: WorkfaceConfig,
+  { minimum, split, maximum, factor, offset }: StaticAssessmentConfig['fractureFormula'],
+): FractureResult | undefined {
+  if (!Number.isFinite(thicknessM) || thicknessM < minimum || thicknessM > maximum) return
+  const empiricalHeightM = factor * (thicknessM < split ? Math.sqrt(thicknessM) : thicknessM) + offset
   const ratioBasedHeightM = seam.fractureMiningRatio * thicknessM
   // 经验公式与裂采比推算取控制高度，所需保护层按局部煤厚乘保护系数计算。
   const controllingHeightM = Math.max(empiricalHeightM, ratioBasedHeightM)
@@ -1003,12 +1025,14 @@ function makeTable(title: string, rows: Row[], complete = true): Table {
 
 /** 支持本地 CSV 和已解析的离线业务数据，使用同一套三图计算。 */
 export async function analyzeStaticRisk(
-  workface: string, directory: string | StaticData, signal: AbortSignal, config: StaticConfig = staticConfig,
+  workface: string, directory: string | StaticData, signal: AbortSignal, config: StaticAssessmentConfig,
 ): Promise<StaticAssessmentResult> {
   // -------------------- 步骤 1：读取并校验静态 CSV --------------------
   signal.throwIfAborted()
-  const workfaceConfig = Object.hasOwn(config.workfaces, workface) ? config.workfaces[workface] : undefined
-  const data = typeof directory === 'string' ? await readStaticData(directory, workfaceConfig?.thicknessFile, signal) : directory
+  const workfaceConfig = config.workface
+  const formula = config.fractureFormula
+  const outsideFormula = `煤厚超出经验公式 ${formula.minimum}～${formula.maximum} m 适用范围`
+  const data = typeof directory === 'string' ? await readStaticData(directory, workface, config, signal) : directory
   signal.throwIfAborted()
   // -------------------- 步骤 2：确定井田和目标工作面边界 --------------------
   const { mine, workfaces, thickness } = data
@@ -1089,7 +1113,7 @@ export async function analyzeStaticRisk(
   let seam: Seam | undefined
   if (workfaceConfig) {
     try {
-      const configuredSeam = Object.hasOwn(config.seams, workfaceConfig.seam) ? config.seams[workfaceConfig.seam] : undefined
+      const configuredSeam = config.seam
       if (!configuredSeam || [configuredSeam.fractureMiningRatio, configuredSeam.protectionFactor, workfaceConfig.width, workfaceConfig.length, workfaceConfig.designHeight, config.grid.faceSpacing]
         .some(n => !Number.isFinite(n) || n <= 0)) {
         throw new Error('工作面、煤层或网格参数缺失或无效')
@@ -1134,11 +1158,11 @@ export async function analyzeStaticRisk(
       const cells = (await gridCells(grid, target, signal, coverage.sides)).map(({ index, calculationPoint, clippedAreaM2, coveredAreaM2 }): ZoneCell => {
         const progressM = calculateMiningProgress(calculationPoint, advance)
         const localThicknessM = coveredAreaM2 > 1e-9 ? interpolateThickness(thickness, progressM) : undefined
-        const fracture = localThicknessM === undefined ? undefined : calculateFractureHeight(localThicknessM, seam, workfaceConfig)
+        const fracture = localThicknessM === undefined ? undefined : calculateFractureHeight(localThicknessM, seam, workfaceConfig, formula)
         const primary = fracture?.primaryProtection
         const level = primary && calculateWaterChannelRiskLevel(primary.remainingThicknessM, primary.protectionMarginM, config.levels.channel)
         const unclassifiedReason = level ? undefined : localThicknessM === undefined ? '超出煤厚资料覆盖范围' :
-          `煤厚超出经验公式 ${fractureFormulaConfig.minimum}～${fractureFormulaConfig.maximum} m 适用范围`
+          outsideFormula
         return { index, calculationPoint, clippedAreaM2, coveredAreaM2, classifiedAreaM2: level ? coveredAreaM2 : 0,
           progress: progressM, thickness: localThicknessM, fracture, level, unclassifiedReason }
       })
@@ -1214,13 +1238,13 @@ export async function analyzeStaticRisk(
   }
   if (thickness && workfaceConfig) {
     tables.push(makeTable('回采进尺与煤厚样点试算', thickness.map(sample => {
-      const fracture = seam && calculateFractureHeight(sample.thickness, seam, workfaceConfig)
+      const fracture = seam && calculateFractureHeight(sample.thickness, seam, workfaceConfig, formula)
       return {
         '回采进尺(m)': sample.progress, '原表横坐标Y(m)': sample.easting, '煤厚(m)': sample.thickness,
         ...fractureColumns(names, fracture),
-        缺项: fracture ? null : seam ? `煤厚超出经验公式 ${fractureFormulaConfig.minimum}～${fractureFormulaConfig.maximum} m 适用范围` : '煤层或工作面配置无效',
+        缺项: fracture ? null : seam ? outsideFormula : '煤层或工作面配置无效',
       }
-    }), Boolean(seam) && thickness.every(({ thickness }) => thickness >= fractureFormulaConfig.minimum && thickness <= fractureFormulaConfig.maximum)))
+    }), Boolean(seam) && thickness.every(({ thickness }) => thickness >= formula.minimum && thickness <= formula.maximum)))
   }
   if (channelMap) {
     const rows = channelMap.cells.map((cell, i): Row => {

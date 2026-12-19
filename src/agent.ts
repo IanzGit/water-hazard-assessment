@@ -15,7 +15,7 @@ export function apply(ctx: any, config: RoofWarningSettings) {
     text: ({ agent }: any) => agent?.ctx.tools.get('skill', agent)
       && ctx.shellRuntime.rootOf(agent).skills?.includes(skillDefinition.name)
       && agent.ctx.tools.get(tools.analyzeRoofWaterWarning.capability.name, agent)
-      ? `工作面顶板水害预警分析使用 ${skillDefinition.name}，按工作面编号调用，静态试算使用本地 CSV。全矿安全态势汇总中的水害专题按安全态势场景处理。`
+      ? `工作面顶板水害预警分析使用 ${skillDefinition.name}，按矿井和工作面调用；工作面不能唯一定位时先确认矿井。静态试算使用已配置的本地 CSV。全矿安全态势汇总中的水害专题按安全态势场景处理。`
       : '',
   })
 }

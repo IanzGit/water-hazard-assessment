@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { resolve, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { buildPlugin } from '../scripts/build.mjs'
-import { staticFiles, staticSourceFolder } from '../src/services/roof-water-warning/config.ts'
+import { mineCatalogFile, staticSourceFolder } from '../src/services/roof-water-warning/config.ts'
+import { catalog, staticFiles } from './fixtures/mine-catalog.ts'
 import { csvFixture, thicknessFile } from './fixtures/static-csv.ts'
 import { runtimeFixture } from './fixtures/runtime.ts'
 
@@ -25,7 +26,9 @@ async function buildFixture(t: { after(callback: () => Promise<void>): void }) {
   await symlink(resolve(source, '../../shared'), join(root, 'shared'), junction)
   await symlink(resolve(source, '../../node_modules'), join(root, 'node_modules'), junction)
   await symlink(join(source, 'node_modules'), join(target, 'node_modules'), junction)
-  for (const path of ['skills', 'package.json']) await cp(join(source, path), join(target, path), { recursive: true })
+  for (const path of ['skills', 'package.json', mineCatalogFile]) {
+    await cp(join(source, path), join(target, path), { recursive: true })
+  }
   return { root, target }
 }
 
@@ -48,6 +51,24 @@ test('构建默认从插件内 data 复制 CSV，独立检出无需实施方案�
   for (const file of [...Object.values(staticFiles), thicknessFile]) {
     assert.deepEqual(await readFile(join(target, 'dist/static-data', file)), await readFile(join(source, file)))
   }
+})
+
+test('构建按矿井目录复制分目录资料，并替换改名后的旧副本', async t => {
+  const { target } = await buildFixture(t)
+  const staticDataDir = await csvFixture(t)
+  await buildPlugin(target, { staticDataDir })
+  const mines = structuredClone(catalog.mines)
+  const relativeFile = 'hongliu/richness.csv'
+  await mkdir(join(staticDataDir, 'hongliu'))
+  await cp(join(staticDataDir, staticFiles.richness), join(staticDataDir, relativeFile))
+  mines.hongliu.staticData!.richness = relativeFile
+  const updated = JSON.stringify({ schemaVersion: 1, mines })
+  await writeFile(join(target, mineCatalogFile), updated)
+  await buildPlugin(target, { staticDataDir })
+  const dist = join(target, 'dist')
+  assert.equal(await readFile(join(dist, mineCatalogFile), 'utf8'), updated)
+  assert.deepEqual(await readFile(join(dist, 'static-data', relativeFile)), await readFile(join(staticDataDir, relativeFile)))
+  await assert.rejects(readFile(join(dist, 'static-data', staticFiles.richness)), { code: 'ENOENT' })
 })
 
 test('中文空格路径的构建插件随包加载静态 CSV，脱离维护源离线交付三图', async t => {

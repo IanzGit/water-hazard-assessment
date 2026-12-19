@@ -2,42 +2,25 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createDataAccessReader } from '../src/services/roof-water-warning/dynamic-assessment.ts'
 
-function readerFixture(total = 193, complete = true) {
-  const rows = Array.from({ length: total }, (_, index) => ({ UnitId: 10002, PointId: index + 1 }))
-  const calls: { method: string; args: any }[] = []
+function readerFixture(rowCount = 193, { complete = true, truncated = false } = {}) {
+  const rows = Array.from({ length: rowCount }, (_, index) => ({ UnitId: 10002, PointId: index + 1 }))
+  const calls: { id: string; version: number; method: string; args: unknown }[] = []
   const ctx: any = {
     coalApplication: {
       services: {
         forPlugin: () => ({
-          call: async (_id: string, _version: number, method: string, args: any) => {
-            calls.push({ id: _id, method, args })
-            if (method === 'execute') {
-              return {
-                total,
-                rows: rows.slice(0, 10),
-                returned: Math.min(10, total),
-                truncated: !complete,
-                source: { complete },
-              }
-            }
-            if (method === 'exportData') return { artifact_id: 'fixture-artifact' }
-            throw new Error('未知服务')
+          call: async (id: string, version: number, method: string, args: unknown) => {
+            calls.push({ id, version, method, args })
+            return { rows, truncated, source: { complete } }
           },
         }),
-      },
-    },
-    analysis: {
-      artifacts: {
-        rows: async function* () {
-          yield* rows
-        },
       },
     },
   }
   const exec: any = {
     name: 'analyze_roof_water_warning', callId: 'call-1', agent: {}, signal: new AbortController().signal,
   }
-  return { reader: createDataAccessReader(ctx, exec, 'root-1', exec.name), calls, rows }
+  return { reader: createDataAccessReader(ctx, exec, exec.name), calls, rows }
 }
 
 const request = {
@@ -47,36 +30,32 @@ const request = {
   params: {},
 }
 
-test('固定分析读取完整制品，不使用模型预览行', async () => {
+test('固定分析只调用管控平台 execute 并直接使用全量行', async () => {
   const fixture = readerFixture(193)
   const result = await fixture.reader.read(request, new AbortController().signal)
-  assert.equal(result.rows.length, 193)
-  assert.equal(result.total, 193)
-  assert.deepEqual(fixture.calls.map(call => call.method), ['execute', 'exportData'])
-  assert.equal(fixture.calls[0].id, 'control-platform-access.v1')
-  assert.equal(fixture.calls[0].args.tool, 'geology')
-  assert.equal(fixture.calls[1].id, 'query.v1')
-  assert.equal(fixture.calls[1].args.data.total, 193)
-  assert.equal(fixture.calls[1].args.data.source.complete, true)
+  assert.deepEqual(result, fixture.rows)
+  assert.deepEqual(fixture.calls, [{
+    id: 'control-platform-access.v1', version: 1, method: 'execute',
+    args: { tool: 'geology', arguments: { action: request.action, params: request.params } },
+  }])
 })
 
-test('不完整区间不导出残缺快照，非区间不完整立即失败', async () => {
-  const interval = readerFixture(2, false)
-  const result = await interval.reader.read({ ...request, interval: true }, new AbortController().signal)
-  assert.deepEqual(result, { rows: [], total: 2 })
-  assert.deepEqual(interval.calls.map(call => call.method), ['execute'])
-  const immediate = readerFixture(2, false)
-  await assert.rejects(immediate.reader.read(request, new AbortController().signal), /数据不完整/)
-  assert.deepEqual(immediate.calls.map(call => call.method), ['execute'])
+test('未标记完整或被标记截断的响应不交给分析', async () => {
+  for (const flags of [{ complete: false }, { truncated: true }]) {
+    const fixture = readerFixture(2, flags)
+    await assert.rejects(fixture.reader.read(request, new AbortController().signal), /数据不完整/)
+    assert.deepEqual(fixture.calls.map(call => call.method), ['execute'])
+    assert.equal(fixture.reader.source(undefined).requests[0].complete, false)
+  }
 })
 
-test('预取消不调用服务，完整空结果无需导出', async () => {
+test('预取消不调用服务，完整空结果直接返回', async () => {
   const cancelled = readerFixture()
   const controller = new AbortController()
   controller.abort()
   await assert.rejects(cancelled.reader.read(request, controller.signal))
   assert.equal(cancelled.calls.length, 0)
   const empty = readerFixture(0)
-  assert.deepEqual(await empty.reader.read(request, new AbortController().signal), { rows: [], total: 0 })
+  assert.deepEqual(await empty.reader.read(request, new AbortController().signal), [])
   assert.deepEqual(empty.calls.map(call => call.method), ['execute'])
 })

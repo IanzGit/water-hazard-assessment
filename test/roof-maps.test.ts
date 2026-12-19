@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { staticConfig } from './fixtures/mine-catalog.ts'
 import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type RequestListener } from 'node:http'
 import { deliveredView, visibleViews } from '../src/client.ts'
@@ -33,7 +34,7 @@ test('三图只由所属会话领取一次，撤权和跨会话请求无法取�
       binding: async (sessionId: string) => ({ ...owner, userId: requestedUser, sessionId }),
     },
   }, { appId: 'coal' })
-  const domain = (await analyzeStaticRisk('I040206', await csvFixture(t), signal)).mapData!
+  const domain = (await analyzeStaticRisk('I040206', await csvFixture(t), signal, staticConfig)).mapData!
   const data: RoofMapsData = serializeRoofMaps(domain)
   assert.equal(data.maps.length, 3)
   // HTTP 交付按 JSON 协议省略可选的 undefined 字段，预期值也按相同协议比较。

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { unlink } from 'node:fs/promises'
 import { join } from 'node:path'
-import { staticConfig, staticFiles } from '../src/services/roof-water-warning/config.ts'
+import { staticConfig, staticFiles } from './fixtures/mine-catalog.ts'
 import {
   analyzeStaticRisk, calculateMiningProgress, calculateAscendingRiskLevel, calculateFractureHeight,
   calculateWaterChannelRiskLevel, interpolateThickness, calculateHazardIndex, bounds, contains,
@@ -12,14 +12,15 @@ import { serializeRoofMaps } from '../src/services/roof-water-warning/index.ts'
 import { csvFixture, easting, face, facesCsv, fixtureSamples, mine, thicknessFile } from './fixtures/static-csv.ts'
 
 const signal = () => new AbortController().signal
-const params = staticConfig.workfaces.I040206
-const seam = staticConfig.seams[params.seam]
+const params = staticConfig.workface!
+const seam = staticConfig.seam!
+const formula = staticConfig.fractureFormula
 const tiling = { ...staticConfig, grid: { ...staticConfig.grid, mineNodes: 35 } }
 const close = (actual: number, expected: number) =>
   assert.ok(Math.abs(actual - expected) < 1e-6, `${actual} 与 ${expected} 不一致`)
 
 test('经验公式的分段端点、裂采比控制、方案 A 及几何判定', () => {
-  const calc = (thickness: number) => calculateFractureHeight(thickness, seam, params)
+  const calc = (thickness: number) => calculateFractureHeight(thickness, seam, params, formula)
   for (const invalid of [0.99999, 10.00001, NaN, Infinity]) assert.equal(calc(invalid), undefined)
   close(calc(1)!.empiricalHeightM, 30)
   close(calc(2.999)!.empiricalHeightM, 20 * Math.sqrt(2.999) + 10)
@@ -35,9 +36,9 @@ test('经验公式的分段端点、裂采比控制、方案 A 及几何判定',
   close(result.auxiliaryProtection[0].protectionMarginM, -141.96)
   assert.deepEqual([result.primaryProtection, ...result.auxiliaryProtection].map(p => p.judgment), ['保护层厚度不足', '存在几何沟通条件'])
   assert.equal(calc(3)!.primaryProtection.judgment, '满足名义保护厚度')
-  const atCritical = calculateFractureHeight(5, seam, { ...params, primaryAquifer: { ...params.primaryAquifer, spacing: 145 } })!
+  const atCritical = calculateFractureHeight(5, seam, { ...params, primaryAquifer: { ...params.primaryAquifer, spacing: 145 } }, formula)!
   assert.equal(atCritical.primaryProtection.judgment, '达到保护厚度临界值')
-  const atConnection = calculateFractureHeight(5, seam, { ...params, primaryAquifer: { ...params.primaryAquifer, spacing: 110 } })!
+  const atConnection = calculateFractureHeight(5, seam, { ...params, primaryAquifer: { ...params.primaryAquifer, spacing: 110 } }, formula)!
   assert.equal(atConnection.primaryProtection.judgment, '存在几何沟通条件')
 })
 
@@ -130,12 +131,11 @@ test('缺失边界和重复样点明确部分交付，新增工作面仅需配�
   const missing = await analyzeStaticRisk('I040206', directory, signal(), tiling)
   assert.match(missing.stage.reason, /缺少真实边界/)
   assert.deepEqual(missing.mapData?.maps.map(map => map.kind), ['richness'])
-  const expanded = { ...tiling, workfaces: { ...tiling.workfaces, 'NEW-1': params } }
-  const added = await analyzeStaticRisk('NEW-1', directory, signal(), expanded)
+  const added = await analyzeStaticRisk('NEW-1', directory, signal(), tiling)
   assert.equal(added.mapData?.maps.length, 3)
   assert.equal(added.stage.status, '成功')
   await unlink(join(directory, staticFiles.richness))
-  const noRichness = await analyzeStaticRisk('NEW-1', directory, signal(), expanded)
+  const noRichness = await analyzeStaticRisk('NEW-1', directory, signal(), tiling)
   assert.deepEqual(noRichness.mapData?.maps.map(map => map.kind), ['channel'])
   assert.match(noRichness.stage.reason, /缺少本地 CSV/)
 
@@ -158,7 +158,7 @@ test('异常模型报告 IDW 回退，静态计算支持在途取消', async t =
   assert.equal(model.predict([1, 0]).value, 2)
   const directory = await csvFixture(t)
   const controller = new AbortController()
-  const run = analyzeStaticRisk('I040206', directory, controller.signal)
+  const run = analyzeStaticRisk('I040206', directory, controller.signal, staticConfig)
   setImmediate(() => controller.abort())
   await assert.rejects(run, /abort/i)
 })

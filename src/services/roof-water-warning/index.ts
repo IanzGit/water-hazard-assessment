@@ -4,9 +4,10 @@ import type { Artifact } from '@dsh-industry/analysis-runtime/runtime/artifacts'
 import type { Execution } from '../../../../../shared/plugin-contract.ts'
 import { authorizeTool } from '../../../../../shared/runtime/authorization.ts'
 import type { Owner, RoofMapsStore } from '../../host.ts'
-import { staticDataFolder, monitoringSite, type Stage, type Table, type Bounds, type XY,
+import { staticDataFolder, deployedMineCatalogFile, mineIdPattern, type Stage, type Table, type Bounds, type XY,
   type GridLayout, type MapKind, type ZoneLevel, type GeometryJudgment } from './config.ts'
-import { analyzeStaticRisk, type StaticMaps } from './static-assessment.ts'
+import { loadMineCatalog, resolveAssessmentTarget } from './mine-catalog.ts'
+import { analyzeStaticRisk, type StaticAssessmentResult, type StaticMaps } from './static-assessment.ts'
 import { analyzeDynamicWarnings, createDataAccessReader, type DynamicAssessmentResult, type Period } from './dynamic-assessment.ts'
 import { assessComprehensiveWarning } from './comprehensive-assessment.ts'
 
@@ -14,9 +15,13 @@ import { assessComprehensiveWarning } from './comprehensive-assessment.ts'
 // 一、业务入口参数、最终结果和图件协议
 // ============================================================
 
-export type RoofWarningSettings = { appId: string; pluginRoot: string; staticDataDir?: string }
-export type RoofWarningArgs = { workface: string; start_time?: string; end_time?: string; static_only?: boolean }
+export type RoofWarningSettings = {
+  appId: string; pluginRoot: string; staticDataDir?: string; mineCatalogFile?: string; allowedMineIds?: readonly string[]
+}
+export type RoofWarningArgs = { mine?: string; workface: string; start_time?: string; end_time?: string; static_only?: boolean }
 export type RoofWarningResult = {
+  mineId: string
+  workface: string
   title: string
   answer: string
   summaryTables: ReturnType<typeof summarizeTable>[]
@@ -109,24 +114,33 @@ export async function analyzeRoofWaterWarning(
   const owner = await authorizeTool(ctx.shellRuntime, exec, delivery.tool)
   const task = ctx.analysis.taskIdentity(exec.agent)
   if (owner.appId !== config.appId || task.session !== owner.sessionId) throw new Error('水害工具应用或根会话不匹配')
-  const workface = args.workface.toUpperCase()
   const directory = config.staticDataDir ?? join(config.pluginRoot, staticDataFolder)
-  if (!isAbsolute(directory)) throw new Error('部署配置的静态 CSV 目录须为绝对路径')
+  const catalogFile = config.mineCatalogFile ?? join(config.pluginRoot, deployedMineCatalogFile)
+  if (!isAbsolute(directory) || !isAbsolute(catalogFile)) throw new Error('部署配置的静态 CSV 目录与矿井目录须为绝对路径')
+  if (config.allowedMineIds !== undefined && (!Array.isArray(config.allowedMineIds) ||
+    config.allowedMineIds.some(id => typeof id !== 'string' || !mineIdPattern.test(id)))) {
+    throw new Error('部署配置的 allowedMineIds 须为矿井 ID 列表')
+  }
+  const catalog = await loadMineCatalog(catalogFile, signal)
+  const { mineId, mineName, workface, ruleProfile, catalogRevision, static: staticConfig, dynamic } =
+    resolveAssessmentTarget(catalog, args.workface, args.mine, config.allowedMineIds)
+  const targetSource = { mineId, mineName, workface, ruleProfile, catalogRevision }
 
   // -------------------- 步骤 2：静态三图与动态监测独立并行 --------------------
   let dataAccessReader: ReturnType<typeof createDataAccessReader> | undefined
-  const staticEvaluation = analyzeStaticRisk(workface, directory, signal)
+  const staticEvaluation: Promise<StaticAssessmentResult> | StaticAssessmentResult =
+    staticConfig ? analyzeStaticRisk(workface, directory, signal, staticConfig) : {
+      stage: { stage: '静态指标', status: '未执行', reason: '工作面未配置静态资料或判据' }, tables: [], summaries: [], sources: [],
+    }
   const dynamicEvaluation = (async (): Promise<DynamicAssessmentResult> => {
     const unavailable = (status: Stage['status'], reason: string): DynamicAssessmentResult => ({
       stage: { stage: '动态指标', status, reason }, tables: [], ratedCount: 0, assessments: [],
     })
     if (args.static_only) return unavailable('未执行', '本次仅执行静态试算')
-    if (!monitoringSite.workfaces.includes(workface)) {
-      return unavailable('未执行', `工作面 ${workface} 未配置${monitoringSite.name}全矿动态监测`)
-    }
+    if (!dynamic) return unavailable('未执行', `工作面 ${workface} 未配置动态监测`)
     try {
-      dataAccessReader = createDataAccessReader(ctx, exec, task.session, delivery.tool)
-      const result = await analyzeDynamicWarnings(dataAccessReader.read, workface, args.start_time ?? '', args.end_time ?? '', signal)
+      dataAccessReader = createDataAccessReader(ctx, exec, delivery.tool)
+      const result = await analyzeDynamicWarnings(dataAccessReader.read, dynamic, args.start_time ?? '', args.end_time ?? '', signal)
       await dataAccessReader.authorize()
       return result
     } catch {
@@ -150,7 +164,7 @@ export async function analyzeRoofWaterWarning(
       columns: table.columns, rows: (async function* () { yield* table.rows })(),
     }, {
       kind: 'water-hazard-assessment', tool: delivery.tool, task: task.task, run: task.run,
-      call: callId, lineageVersion: 1, complete: table.complete ?? null, ...source,
+      call: callId, lineageVersion: 1, complete: table.complete ?? null, ...targetSource, ...source,
     }, signal) as Promise<Artifact>
   }
 
@@ -159,7 +173,7 @@ export async function analyzeRoofWaterWarning(
     artifacts.push(artifact)
   }
 
-  const localSource = { system: 'local-csv', files: staticResult.sources, sourceTools: [delivery.tool], workface }
+  const localSource = { system: 'local-csv', files: staticResult.sources, sourceTools: [delivery.tool] }
   for (const table of staticResult.tables) {
     if (table.columns.length) recordTable(table, await saveTable(table, localSource))
   }
@@ -189,24 +203,31 @@ export async function analyzeRoofWaterWarning(
     rows: stages.map(({ stage, status, reason }) => ({ 阶段: stage, 状态: status, 原因: reason })),
   }
   // 状态表只记录各阶段可交付状态，来源数据各自保留在静态与动态制品中。
-  recordTable(statusTable, await saveTable(statusTable, { system: 'water-hazard-assessment', sourceTools: [delivery.tool], workface }))
+  recordTable(statusTable, await saveTable(statusTable, { system: 'water-hazard-assessment', sourceTools: [delivery.tool] }))
   const { roofMaps, presentation_warnings } = await deliverRoofMaps(staticResult.mapData, {
     owner, authorize, pending: () => ctx.coalWaterHazard.roofMaps,
   }, signal)
-  const title = `${workface}工作面顶板水害预警分析`
+  const title = `${mineName} ${workface}工作面顶板水害预警分析`
   const { period, ratedCount } = dynamicResult
+  const hasFacePoints = dynamicResult.assessments.some(({ point }) => point.scope === 'workface')
+  const hasSharedPoints = dynamicResult.assessments.some(({ point }) => point.scope === 'mine')
+  const monitoringScope = hasFacePoints
+    ? (hasSharedPoints ? '工作面及引用的矿井公共测点' : '工作面测点')
+    : '矿井公共测点'
   const maps = staticResult.mapData?.maps.map(({ title, method }) => `${title}（${method}）`).join('、')
   const answer = [
     `# ${title}`,
     '## 1. 顶板水害静态分区图',
     `${inlineText(staticResult.stage.reason)}。${maps ? `已交付${maps}及计算明细。` : ''}静态分级和几何判定用于试算，正式应用须经专业核定。`,
     '## 2. 动态监测指标',
-    `${period ? `${monitoringSite.name}全矿动态监测周期为${period.start}至${period.end}（北京时间）。` : ''}动态监测${dynamicResult.stage.status}。${inlineText(dynamicResult.stage.reason)}。` +
+    `${period ? `${monitoringScope}的动态监测周期为${period.start}至${period.end}（北京时间）。` : ''}动态监测${dynamicResult.stage.status}。${inlineText(dynamicResult.stage.reason)}。` +
       (dynamicResult.tables.length ? `有${ratedCount}个测点取得单项等级，最低等级、候选等级和缺项见监测动态指标状态表及逐日明细。` : ''),
     '## 3. 综合预警',
     `综合预警${comprehensiveResult.status}。${inlineText(comprehensiveResult.reason)}。`,
   ].join('\n\n')
   const value: RoofWarningResult = {
+    mineId,
+    workface,
     title,
     answer,
     summaryTables: [...dynamicResult.tables, ...staticResult.summaries].map(summarizeTable),

@@ -1,34 +1,70 @@
 import { build } from 'esbuild'
-import { copyFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { staticConfig, staticDataFolder, staticFiles, staticSourceFolder } from '../src/services/roof-water-warning/config.ts'
+import { deployedMineCatalogFile, mineCatalogFile, staticDataFolder, staticSourceFolder } from '../src/services/roof-water-warning/config.ts'
+import { catalogCsvFiles, parseMineCatalog, resolveCatalogCsv } from '../src/services/roof-water-warning/mine-catalog.ts'
 
 // 插件内 data/ 是默认维护源，构建复制到 dist，部署包沿用现有插件打包机制。
-async function stageStaticData(root, source) {
+async function stageStaticData(root, source, catalogFile) {
   const directory = source ?? resolve(root, staticSourceFolder)
-  const available = await readdir(directory).catch(error => {
+  const available = await stat(directory).then(info => info.isDirectory(), error => {
     if (error.code !== 'ENOENT' || source !== undefined) throw error
-    return []
+    return false
   })
-  const files = new Set([...Object.values(staticFiles), ...Object.values(staticConfig.workfaces).map(face => face.thicknessFile)])
-  const target = join(root, staticDataFolder)
-  if (resolve(directory) === resolve(target)) throw new Error('静态 CSV 维护目录须独立于构建产物')
-  if (!available.length) {
-    console.warn('[water-hazard-assessment] 未找到静态 CSV 维护目录；请在交付构建提供 WATER_HAZARD_STATIC_DATA_DIR')
-  }
-  await mkdir(target, { recursive: true })
-  for (const file of files) {
-    if (available.includes(file)) await copyFile(join(directory, file), join(target, file))
-    else {
-      await rm(join(target, file), { force: true })
-      if (available.length) console.warn('[water-hazard-assessment] 未找到静态 CSV：' + file)
+  const catalogText = await readFile(catalogFile ?? join(root, mineCatalogFile), 'utf8')
+  const files = catalogCsvFiles(parseMineCatalog(catalogText))
+  const deployedCatalog = join(root, deployedMineCatalogFile)
+  const previous = await readFile(deployedCatalog, 'utf8').catch(error => {
+    if (error.code !== 'ENOENT') throw error
+    return undefined
+  })
+  const obsolete = new Set()
+  if (previous !== undefined) {
+    try {
+      const outputKey = file => process.platform === 'win32' ? file.toLowerCase() : file
+      const current = new Set([...files].map(outputKey))
+      for (const file of catalogCsvFiles(parseMineCatalog(previous))) {
+        if (!current.has(outputKey(file))) obsolete.add(file)
+      }
+    } catch {
+      // 旧构建目录可能采用不同配置版本，只清理由当前目录确认路径的资料。
+      console.warn('[water-hazard-assessment] 无法核对旧矿井目录，仅更新当前目录引用的 CSV')
     }
   }
+  const target = join(root, staticDataFolder)
+  if (resolve(directory) === resolve(target)) throw new Error('静态 CSV 维护目录须独立于构建产物')
+  if (!available) {
+    if (source !== undefined) throw new Error('显式静态 CSV 维护路径不是目录')
+    console.warn('[water-hazard-assessment] 未找到静态 CSV 维护目录；请在交付构建提供 WATER_HAZARD_STATIC_DATA_DIR')
+  }
+  const dataFiles = new Map()
+  for (const file of files) {
+    const path = available ? await resolveCatalogCsv(directory, file).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      console.warn('[water-hazard-assessment] 未找到静态 CSV：' + file)
+    }) : undefined
+    if (path) dataFiles.set(file, path)
+  }
+  for (const file of [...files, ...obsolete]) {
+    const output = join(target, file)
+    const path = dataFiles.get(file)
+    if (path) {
+      await mkdir(dirname(output), { recursive: true })
+      await copyFile(path, output)
+    } else {
+      await rm(output, { force: true })
+    }
+  }
+  await mkdir(dirname(deployedCatalog), { recursive: true })
+  await writeFile(deployedCatalog, catalogText)
 }
 
-export async function buildPlugin(root, { staticDataDir = process.env.WATER_HAZARD_STATIC_DATA_DIR } = {}) {
-  await stageStaticData(root, staticDataDir)
+export async function buildPlugin(root, {
+  staticDataDir = process.env.WATER_HAZARD_STATIC_DATA_DIR,
+  catalogFile = process.env.WATER_HAZARD_MINE_CATALOG_FILE,
+} = {}) {
+  await stageStaticData(root, staticDataDir, catalogFile)
   const server = {
     absWorkingDir: root,
     bundle: true,

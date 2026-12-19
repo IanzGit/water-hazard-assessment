@@ -42,23 +42,10 @@ test('插件注册一个顶板工具和一个 Skill，Skill 只依赖所属插�
     skills: [],
     services: [{ id: 'control-platform-access.v1', version: 1, methods: ['execute'] }],
   }
-  const query: any = {
-    contractVersion: 1,
-    id: 'query',
-    name: '智能查数',
-    version: '1',
-    description: '',
-    directory: 'plugins/query',
-    resourceId: 'coal.plugin.query',
-    tools: [{ id: 'coal.query.export-data', name: 'query_export_data' }],
-    skills: [],
-    services: [{ id: 'query.v1', version: 1, methods: ['exportData'] }],
-  }
   assert.deepEqual(definition.dependencies, [
     { plugin: 'control-platform-access', services: ['control-platform-access.v1'] },
-    { plugin: 'query', services: ['query.v1'] },
   ])
-  assert.deepEqual(validatePlugins([definition, dataAccess, query], commonCapabilities), [dataAccess, query, definition])
+  assert.deepEqual(validatePlugins([definition, dataAccess], commonCapabilities), [dataAccess, definition])
   const resources = pluginResources([definition], root, root, 'coal', 'revision')
   assert.deepEqual(resources.find(resource => resource.id === definition.resourceId).publicMetadata.memberIds, [
     'coal.water-hazard-assessment.analyze_roof_water_warning',
@@ -128,7 +115,7 @@ test('动态数据授权失败或日期无效时仍交付静态图，静态专�
   assert.equal(upstream.requests.length, 0)
 })
 
-test('I040206 同时交付静态图、红柳全矿监测评分及制品来源', async t => {
+test('I040206 仅通过数据接入服务交付静态图、红柳全矿监测评分及制品来源', async t => {
   t.mock.method(Date, 'now', () => fixtureNow)
   const upstream = roofMonitoringFixture()
   t.mock.method(globalThis, 'fetch', upstream.fetcher)
@@ -136,7 +123,7 @@ test('I040206 同时交付静态图、红柳全矿监测评分及制品来源', 
   const value = await fixture.call(roofTool, { ...roofArgs, start_time: sampleDay, end_time: sampleDay })
   assert.ok(value.roofMaps)
   assert.match(value.answer, /有8个测点取得单项等级/)
-  assert.match(value.answer, /全矿动态监测/)
+  assert.match(value.answer, /矿井公共测点的动态监测/)
   // 即使存在红色动态预警和静态分区，也不能自行推导综合等级。
   assert.match(value.answer, /综合预警未执行。实施方案未提供静态分区与动态指标的综合判定规则/)
   const stages = await fixture.readRows(value.tables.find((table: any) => table.title === '分析阶段状态'))
@@ -147,7 +134,8 @@ test('I040206 同时交付静态图、红柳全矿监测评分及制品来源', 
   assert.equal((await fixture.readRows(ref)).length, 10)
   const artifact = await fixture.artifacts.get('root-1', ref.artifact_id)
   assert.equal(artifact?.source.system, 'control-platform')
-  assert.deepEqual(artifact?.source.sourceTools.toSorted(), [roofTool, 'mcp__control-platform__geology', 'query_export_data'])
+  assert.deepEqual(artifact?.source.sourceTools.toSorted(), [roofTool, 'mcp__control-platform__geology'])
+  assert.equal(artifact?.source.source_ids, undefined)
   assert.ok(upstream.requests.every(request => /GetPointInfo|QueryChartData|GetPointRealData2/.test(request.path)))
   assert.ok(artifact?.source.requests.some((request: { params: Record<string, unknown>; complete: boolean }) =>
     request.params.startTime === '2026-07-09 00:00:00' && request.complete))

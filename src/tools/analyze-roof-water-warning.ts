@@ -10,10 +10,15 @@ const capability = {
   name: 'analyze_roof_water_warning',
   title: '顶板水害预警分析',
   description:
-    '按工作面编号分析本地 CSV 静态分区，I040206 可同时分析红柳煤矿全矿动态监测。',
+    '按矿井和工作面分析静态分区以及配置的动态测点。工作面跨矿重名时必须指定矿井。',
   inputSchema: {
     type: 'object' as const,
     properties: {
+      mine: {
+        type: 'string' as const,
+        minLength: 1,
+        description: '矿井 ID、名称或别名；优先提供 ID。只有工作面能唯一定位时才可省略。',
+      },
       workface: {
         type: 'string' as const,
         pattern: workfaceCodePattern.source,
@@ -57,6 +62,9 @@ export const roofWaterWarningTool = {
     if (errors.length) throw new Error('工具参数无效：' + errors.join('; '))
     if (!workfaceCodePattern.test(args.workface)) {
       throw new Error('工具参数无效：请输入工作面编号')
+    }
+    if (args.mine !== undefined && !args.mine.trim()) {
+      throw new Error('工具参数无效：矿井不能为空')
     }
     return args
   },

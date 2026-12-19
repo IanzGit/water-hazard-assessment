@@ -23,7 +23,7 @@ test('图件交付失败仍返回完整 CSV 和单份任务交付结果，CSV �
   assert.deepEqual(records[0].value, value)
   const [body, json] = runtime.registry.get(toolName).output.render({}, value)
   assert.deepEqual(body.text.match(/^#{1,2} .+$/gm), [
-    '# I040206工作面顶板水害预警分析',
+    '# 红柳煤矿 I040206工作面顶板水害预警分析',
     '## 1. 顶板水害静态分区图', '## 2. 动态监测指标', '## 3. 综合预警',
   ])
   assert.deepEqual(JSON.parse(json.text).tables, value.tables)

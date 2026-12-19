@@ -8,7 +8,7 @@ import { roofMapsRoute } from '../../src/services/roof-water-warning/config.ts'
 import { buildPlugin } from '../../scripts/build.mjs'
 import { runtimeFixture } from '../fixtures/runtime.ts'
 import { csvFixture, facesCsv } from '../fixtures/static-csv.ts'
-import { staticFiles } from '../../src/services/roof-water-warning/config.ts'
+import { staticFiles } from '../fixtures/mine-catalog.ts'
 
 const root = resolve(import.meta.dirname, '../..')
 const cleanups: (() => Promise<void>)[] = []

@@ -2,10 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { analyzeDynamicWarnings } from '../src/services/roof-water-warning/dynamic-assessment.ts'
 import { fixtureNow, roofMonitoringFixture, dataTable, sampleDay } from './fixtures/water-hazard.ts'
+import { dynamicConfig } from './fixtures/mine-catalog.ts'
 
 const signal = () => new AbortController().signal
-const run = (fixture = roofMonitoringFixture(), options: { now?: number; rainfallIncrementMinutes?: number } = {}) =>
-  analyzeDynamicWarnings(fixture.api, 'I040206', sampleDay, sampleDay, signal(), { now: fixtureNow, ...options })
+const run = (fixture = roofMonitoringFixture(), { now = fixtureNow, rainfallIncrementMinutes }: { now?: number; rainfallIncrementMinutes?: number } = {}) => {
+  const points = dynamicConfig.points.map(point => point.metric === 'rainfall' && rainfallIncrementMinutes !== undefined
+    ? { ...point, incrementMinutes: rainfallIncrementMinutes } : point)
+  return analyzeDynamicWarnings(fixture.api, { ...dynamicConfig, points }, sampleDay, sampleDay, signal(), { now })
+}
 const at = (result: Awaited<ReturnType<typeof run>>, id: number) => result.tables[0].rows.find(row => row.点号 === id)!
 
 test('红柳矿井动态评分明确区分全矿、独立观测孔、旧读数和缺项', async () => {
@@ -73,6 +77,21 @@ test('当前日排水量只交付已达到的最低等级，缺一小时的历�
   assert.equal(at(incomplete, 18415654).预警等级, null)
 })
 
+test('上游截断的排水历史标为缺项，不重查或影响其余指标', async () => {
+  const isDrainageHistory = ({ path, form }: { path: string; form: URLSearchParams }) =>
+    path.includes('/Dev_HisStaRecord/') && form.get('pointIds') === '18415654'
+  const fixture = roofMonitoringFixture((request, rows) => {
+    if (isDrainageHistory(request)) return dataTable(rows.slice(-1), rows.length)
+  })
+  const result = await run(fixture)
+  const drainage = at(result, 18415654)
+  assert.equal(drainage.计算值, null)
+  assert.equal(drainage.预警等级, null)
+  assert.match(String(drainage.说明), /数据不完整/)
+  assert.match(String(at(result, 18415659).预警等级), /红色/)
+  assert.equal(fixture.requests.filter(isDrainageHistory).length, 1)
+})
+
 test('接口失败或身份不匹配不拖累其余指标，空数据不冒充正常', async () => {
   const mismatch = roofMonitoringFixture(({ path }, rows) => {
     if (path.endsWith('/GetPointInfo')) {
@@ -90,10 +109,10 @@ test('接口失败或身份不匹配不拖累其余指标，空数据不冒充�
   assert.ok(empty.tables[0].rows.every(row => row.预警等级 === null))
 })
 
-test('旧工作面编号和不合法的日期均不发起动态取数', async () => {
+test('未配置测点和不合法的日期均不发起动态取数', async () => {
   const fixture = roofMonitoringFixture()
-  const unsupported = await analyzeDynamicWarnings(fixture.api, '110205', '', '', signal())
-  const invalid = await analyzeDynamicWarnings(fixture.api, 'I040206', 'bad', sampleDay, signal())
+  const unsupported = await analyzeDynamicWarnings(fixture.api, { ...dynamicConfig, points: [] }, '', '', signal())
+  const invalid = await analyzeDynamicWarnings(fixture.api, dynamicConfig, 'bad', sampleDay, signal())
   assert.equal(unsupported.stage.status, '未执行')
   assert.equal(invalid.stage.status, '失败')
   assert.equal(fixture.requests.length, 0)
