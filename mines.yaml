@@ -1,0 +1,86 @@
+schemaVersion: 1
+mines:
+  hongliu:
+    name: 红柳煤矿
+    platformUnitId: 10001
+    staticData:
+      boundary: 红柳煤矿_井田边界坐标.csv
+      faces: 红柳煤矿_工作面边界坐标.csv
+      richness: 疏放水前单位涌水量.csv
+    seams:
+      I04-2:
+        fractureMiningRatio: 19.04
+        protectionFactor: 7
+        basis: '《顶板导水通道计算公式说明》§2、§3、§7：I04采区2煤实测裂采比；7为本批次类比保护层系数'
+    ruleProfiles:
+      roof-v1:
+        static:
+          grid: { mineNodes: 150, faceSpacing: 10 }
+          interpolation: { minimumSamples: 3, variogramBins: 6, idwPower: 2 }
+          # 《顶板导水通道计算公式说明》§2：局部煤厚 1～10 m、3 m 分段。
+          fractureFormula: { minimum: 1, split: 3, maximum: 10, factor: 20, offset: 10 }
+          richnessUnit: L/(s·m)
+          levels:
+            richness: [0.0906, 0.1112, 0.1319, 0.1526]
+            channel: [15, 10, 5, 0]
+            hazard: [1.4, 2.4, 3.4, 4.4]
+        dynamic:
+          # 按等级由低到高排列；保留实施方案的窗口和阈值。
+          rainfall: [[12, 50], [6, 50], [3, 50], [3, 100]]
+          inflow: { hours: 24, baselineDays: 7, thresholds: [30, 50, 80, 100] }
+          drainage: [22584, 47186, 71788, 96390]
+          borehole: { baselineDays: 30, thresholds: [[0.7, 0.1], [0.9, 0.2], [1.5, 0.3], [2, 0.5]] }
+    sharedPoints:
+      rain:
+        metric: rainfall
+        pointId: 18415652
+        subSysId: 1025
+        code: '64018101860205LJ050100100002'
+        name: 雨量降雨量
+        valueTypeId: 18532
+        unit: mm
+        sampling: interval-increment
+        # 周期与时间戳口径尚待现场确认，不进行雨量评级。
+        incrementMinutes: null
+      inflow:
+        { metric: inflow, pointId: 18415659, subSysId: 1025, code: '64018101860205MN050300400501', name: 红柳煤矿矿井瞬时涌水量水流量, valueTypeId: 10501, unit: 'm³/min', sampling: hourly-mean-rate }
+      drainage:
+        { metric: drainage, pointId: 18415654, subSysId: 1025, code: '64018101860205LJ050400200302', name: 红柳煤矿日总排水水流量, valueTypeId: 10501, unit: 'm³', sampling: daily-cumulative }
+      j21-6:
+        { metric: borehole, pointId: 18415638, subSysId: 1025, code: '64018101860205MN050207103803WaterLevel', name: J21-6井下水文观测孔水位标高水位, valueTypeId: 12001, unit: m, sampling: water-level }
+      z6:
+        { metric: borehole, pointId: 18415640, subSysId: 1025, code: '64018101860205MN050226000004WaterLevel', name: Z6水位, valueTypeId: 12001, unit: m, sampling: water-level }
+      bk6:
+        { metric: borehole, pointId: 18415642, subSysId: 1025, code: '64018101860205MN050226200007WaterLevel', name: BK6水位, valueTypeId: 12001, unit: m, sampling: water-level }
+      surface-1:
+        { metric: borehole, pointId: 18415644, subSysId: 1025, code: '64018101860205MN050226300004WaterLevel', name: 地表观测井1水位, valueTypeId: 12001, unit: m, sampling: water-level }
+      surface-2:
+        { metric: borehole, pointId: 18415646, subSysId: 1025, code: '64018101860205MN050226400004WaterLevel', name: 地表观测井2水位, valueTypeId: 12001, unit: m, sampling: water-level }
+      surface-3:
+        { metric: borehole, pointId: 18415648, subSysId: 1025, code: '64018101860205MN050226500004WaterLevel', name: 地表观测井3水位, valueTypeId: 12001, unit: m, sampling: water-level }
+      j3:
+        { metric: borehole, pointId: 18415650, subSysId: 1025, code: '64018101860205MN050206105003WaterLevel', name: J3井下水文观测孔水位标高水位, valueTypeId: 12001, unit: m, sampling: water-level }
+    workfaces:
+      I040206:
+        ruleProfile: roof-v1
+        # 沿用实施方案中的红柳全矿监测范围。
+        useSharedPoints: [rain, inflow, drainage, j21-6, z6, bk6, surface-1, surface-2, surface-3, j3]
+        static:
+          seam: I04-2
+          thicknessFile: I040206工作面回采进尺与煤厚.csv
+          length: 1660
+          width: 320
+          designHeight: 5
+          # 0 m 对应矿图东向坐标 36390233.9；每向西 1 m 增加 1 m 进尺。
+          advance: { origin: [36390233.9, 0], direction: [-1, 0], metersPerCoordinate: 1, verifyCsvEasting: true }
+          primaryAquifer:
+            id: quaternary
+            name: 第四系
+            spacing: 129
+            basis: '实施方案公式说明 §7：第四系底板至2煤顶板最不利参考间距'
+          auxiliaryAquifers:
+            - id: ziluo
+              name: 直罗组下段含水层
+              spacing: 4.93
+              basis: '实施方案公式说明 §7：引用均值，原资料间距范围0～23.69 m'
+          weights: { richness: 0.4, channel: 0.6 }
