@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { resourceAccess } from '@dsh-industry/analysis-runtime'
 import { ROOF_MAPS_ROUTE } from './services/roof-water-warning/config.ts'
-import type { RoofMapsDto } from './services/roof-water-warning/index.ts'
+import type { RoofMapsDto } from './services/roof-water-warning/config.ts'
 
 export type Owner = {
   appId: string
@@ -10,7 +10,7 @@ export type Owner = {
   sessionId: string
 }
 
-function createRoofMapsStore() {
+export function createRoofMapsStore() {
   const items = new Map<string, { owner: Owner; data: RoofMapsDto; timeout: NodeJS.Timeout }>()
 
   function publish({ appId, userId, sessionId }: Owner, data: RoofMapsDto): string {
@@ -37,7 +37,7 @@ function createRoofMapsStore() {
 
 export type RoofMapsStore = ReturnType<typeof createRoofMapsStore>
 
-function roofMapsHandler(
+export function roofMapsHandler(
   access: { authorize(req: IncomingMessage, session: string): Promise<unknown> },
   runtime: { binding(session: string): Promise<Owner> },
   appId: string,

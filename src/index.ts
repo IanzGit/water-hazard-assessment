@@ -13,7 +13,7 @@ export const tools = { analyzeRoofWaterWarning: roofWaterWarningTool }
 export const skillDefinition = {
   name: 'water-hazard-assessment-guide',
   title: '水害评估',
-  description: '按矿井与工作面试算顶板静态分区并研判已配置的动态测点',
+  description: '对本矿工作面开展顶板静态、动态及综合研判',
 }
 
 export async function createPlugin(root: string): Promise<PluginDefinition> {
@@ -25,7 +25,7 @@ export async function createPlugin(root: string): Promise<PluginDefinition> {
     id: 'water-hazard-assessment',
     name: '水害评估',
     version: '0.1.0',
-    description: '工作面顶板水害预警分析',
+    description: '工作面顶板水害研判',
     directory,
     resourceId: 'coal.plugin.water-hazard-assessment',
     dependencies: [

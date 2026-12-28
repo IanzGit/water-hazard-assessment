@@ -1,0 +1,275 @@
+import assert from 'node:assert/strict'
+import { test, type TestContext } from 'node:test'
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { resolve } from 'node:path'
+import { roofWaterWarningTool as tool } from '../src/tools/analyze-roof-water-warning.ts'
+import { createRoofMapsStore } from '../src/host.ts'
+import { visibleViews } from '../src/client.ts'
+import { STATIC_CSV_SOURCE_DIR } from '../src/services/roof-water-warning/config.ts'
+import type { RoofWarningArgs, RoofWarningResult } from '../src/services/roof-water-warning/index.ts'
+
+const workface = 'I040206'
+const source = 'mcp__control-platform__geology'
+const owner = { appId: 'demo', sessionId: 'root', userId: 'u1', tools: [source,tool.capability.name] }
+const config = {
+  appId: owner.appId, pluginRoot: process.cwd(), staticDataDir: resolve(STATIC_CSV_SOURCE_DIR), mineCatalogFile: resolve('mines.yaml'),
+}
+const args = { workface, assessment_time: '2025-06-15 14:35:00' }
+const point = { UnitId: 10001, SubSysId: 1025, PointId: 18415640, Code: '64018101860205MN050226000004WaterLevel',
+  Name: 'Z6 监测孔', ValueTypeId: 12001, Unit: 'm' }
+const pressure = { ...point, PointId:77, Code:'TEST-PRESSURE', Name:'模拟水压', ValueTypeId:10502, Unit:'MPa' }
+const pressureBinding = "pressure: { pointId: 77, code: TEST-PRESSURE, thresholds: { unit: MPa, blue: 2, yellow: 3, orange: 4, red: 5 } }"
+
+async function configured(t: TestContext, customize = (yaml: string) => yaml) {
+  const root = await mkdtemp(resolve(tmpdir(),'roof-monitor-'))
+  t.after(() => rm(root, { recursive:true, force:true }))
+  const mineCatalogFile = resolve(root,'mines.yaml')
+  const yaml = await readFile(config.mineCatalogFile,'utf8')
+  await writeFile(mineCatalogFile,customize(yaml))
+  return { ...config, mineCatalogFile }
+}
+
+function fixture() {
+  const store = createRoofMapsStore()
+  const saved: { value: RoofWarningResult; meta: unknown }[] = []
+  const calls: string[] = []
+  const revoked = new Set<string>()
+  const controller = new AbortController()
+  const exec = { callId: 'one', agent: { session: { seq: 12 }, ctx: { tools: { get: () => true } } }, signal: controller.signal }
+  const ctx = {
+    shellRuntime: {
+      rootOf: () => owner,
+      authorize: async (_s: string, _kind: string, name: string) => {
+        if (revoked.has(name)) throw new Error('已撤权')
+      },
+    },
+    analysis: {
+      taskIdentity: () => ({ session: 'root', run: 'r', task: 't' }),
+      taskResults: { list: () => saved, save: (r: typeof saved[number]) => saved.push(r) },
+    },
+    coalWaterHazard: { roofMaps: store },
+    coalApplication: { services: { forPlugin: () => ({
+      call: async (service: string, version: number, op: string, query: any): Promise<{ source: { complete: boolean }; rows: Record<string,unknown>[] }> => {
+        assert.deepEqual([service,version,op,query.tool], ['control-platform-access.v1',1,'execute','geology'])
+        const { action, params } = query.arguments
+        calls.push(action)
+        if (action === 'water-point-definitions') return { source: { complete: true }, rows: [point] }
+        assert.equal(action, 'water-raw-history')
+        const rows = ['2025-06-14 14:35:00', '2025-06-15 14:35:00'].map((ValueTime,i) =>
+          ({ PointId: point.PointId, ValueTime, ValueValid: 1, Value: 1000 - i*0.5 }))
+        return { source: { complete: true }, rows: rows.filter(r => r.ValueTime >= params.startTime && r.ValueTime < params.endTime) }
+      },
+    }) } },
+  }
+  const run = (input: RoofWarningArgs, settings = config) => tool.execute(ctx, settings, tool.validate(input), exec)
+  return { run, ctx, store, calls, saved, revoked, controller, exec }
+}
+
+test('工具只接受一个工作面和单时刻，旧参数以及模型传入的身份、路径、任意 scope 均被拒绝', () => {
+  assert.equal(tool.validate({ workface: ' i040206 ' }).workface, workface)
+  for (const invalid of [{}, { workface: ' ' }, { workface: '../x' }, { workface, scope: 'all' }, { workface, userId:'u' },
+    { workface, static_only:true }, { workface, start_time:'2025-06-14' }, { workface, staticDataDir:'x' },
+    { workface, assessment_time:'2025-06-13/2025-06-15' }]) assert.throws(() => tool.validate(invalid))
+})
+
+test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，跳过矩阵', async t => {
+  const f = fixture()
+  const result = await f.run(args,await configured(t))
+  assert.equal(result.scope,'full')
+  assert.ok(result.assessmentTime)
+  assert.equal(result.status,'部分完成')
+  assert.equal(result.static?.indicators.length,3)
+  assert.equal(result.dynamic?.length,7)
+  assert.equal(result.monitoringSource?.requests.length,32)
+  assert.equal(result.dynamic?.find(i => i.metric === 'borehole')?.value,0.5)
+  assert.equal(result.static && 'mapData' in result.static,false)
+  assert.equal(result.comprehensive?.method,'emergency')
+  if (result.comprehensive?.method === 'emergency') assert.equal(result.comprehensive.rule,'R1')
+  assert.match(result.answer,/红色预警 · R1/)
+  assert.match(result.answer,/跳过乘积矩阵/)
+  assert.doesNotMatch(result.answer,/评分项|CSV|分析阶段状态|artifact|18415640|下载/)
+  assert.deepEqual(tool.render({},result),[{ type:'text',text:result.answer }])
+  assert.deepEqual(f.saved[0].meta,{ coalWaterHazard: { session:'root', roofMaps:result.roofMaps } })
+})
+
+test('仅静态不接入平台，图件按应用、用户、会话校验，领取一次，历史切换不串图', async () => {
+  const f = fixture()
+  const result = await f.run({ workface, scope:'static' })
+  assert.equal(result.status,'完成')
+  assert.equal(result.assessmentTime,undefined)
+  assert.equal(result.dynamic,undefined)
+  assert.equal(result.comprehensive,undefined)
+  assert.equal(f.calls.length,0)
+  const id = result.roofMaps!
+  for (const key of ['appId','sessionId','userId']) assert.equal(f.store.take({ ...owner, [key]:'other' }, id),undefined)
+  assert.equal(f.store.take(owner,id)?.maps.length,3)
+  assert.equal(f.store.take(owner,id),undefined)
+  const view = { session:'root', roofMaps:id }
+  const delivered = [{ seq:7, value:view }, { seq:8, value:view }]
+  assert.deepEqual(visibleViews('other',delivered,9),[])
+  assert.deepEqual(visibleViews('root',delivered,6),[])
+  assert.deepEqual(visibleViews('root',delivered,9),[view])
+})
+
+test('图件发布失败保留文字，60 秒后不能再领图', async t => {
+  const f = fixture()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const first = await f.run({ workface, scope:'static' })
+  t.mock.timers.tick(60001)
+  assert.equal(f.store.take(owner,first.roofMaps!),undefined)
+  f.store.publish = () => { throw new Error('private') }
+  f.exec.callId = 'two'
+  const result = await f.run({ workface, scope:'static' })
+  assert.match(result.answer,/图件交付失败/)
+  assert.doesNotMatch(result.answer,/private/)
+  assert.equal(result.static?.indicators[0].grade,5)
+})
+
+test('仅动态只用选孔所需空间资料，Z6 成果保留，同一任务调用只保存一次', async t => {
+  const f = fixture()
+  const input = { ...args, scope:'dynamic' } as const
+  const settings = await configured(t)
+  const result = await f.run(input,settings)
+  assert.equal(result.static,undefined)
+  assert.equal(result.comprehensive,undefined)
+  assert.equal(result.dynamic?.find(i => i.metric === 'borehole')?.value,0.5)
+  assert.equal(result.spatialSources?.length,3)
+  assert.ok(result.spatialSources?.some(i => i.file.includes('水文监测点坐标')))
+  assert.ok(result.spatialSources?.every(i => !i.file.includes('煤厚') && !i.file.includes('单位涌水量')))
+  assert.equal(result.status,'部分完成')
+  assert.equal(result.monitoringSource?.requests.length,32)
+  assert.ok(result.monitoringSource?.requests.every(r => r.complete))
+  assert.match(result.answer,/Z6 监测孔/)
+  assert.match(result.answer,/无法评级/)
+  f.exec.agent.session.seq++
+  await f.run(input,settings)
+  assert.equal(f.saved.length,1)
+})
+
+test('请求未登记工作面、矿井不符或部署不允许均不得取数', async () => {
+  for (const input of [{ workface:'I040205' }, { workface,mine:'其他矿' }, { workface }]) {
+    const f = fixture()
+    const settings = { ...config, allowedMineIds: input.mine || input.workface !== workface ? ['hongliu'] : ['other'] }
+    const result = await f.run(input,settings)
+    assert.equal(result.status,'无法评估')
+    assert.equal(result.static,undefined)
+    assert.equal(f.calls.length,0)
+  }
+})
+
+test('来源撤权剔除动态结果，保留独立静态成果，工具撤权、任务身份错配或取消均不得交付', async t => {
+  const f = fixture()
+  f.revoked.add(source)
+  const result = await f.run(args,await configured(t))
+  assert.equal(result.status,'部分完成')
+  assert.equal(result.static?.indicators.length,3)
+  assert.equal(result.monitoringSource,undefined)
+  assert.doesNotMatch(JSON.stringify(result.dynamic),/Z6 监测孔|1000/)
+  assert.match(result.comprehensive?.missing.join('\n') ?? '',/长观孔水位：.*未获授权/)
+  assert.match(result.answer,/未获授权/)
+  const denied = fixture()
+  denied.revoked.add(tool.capability.name)
+  await assert.rejects(denied.run(args), /撤权/)
+  const bad = fixture()
+  bad.ctx.analysis.taskIdentity = () => ({ session:'other', run:'r', task:'t' })
+  await assert.rejects(bad.run(args),/根会话/)
+  const cancelled = fixture()
+  cancelled.controller.abort()
+  await assert.rejects(cancelled.run(args), { name:'AbortError' })
+  for (const item of [denied,bad,cancelled]) assert.equal(item.saved.length,0)
+})
+
+test('无原始资料时无法评估，默认按启动时刻执行完整评估', async () => {
+  const f = fixture()
+  const start = Date.now()
+  f.revoked.add(source)
+  const result = await f.run({ workface }, { ...config, staticDataDir:resolve('test/absent') })
+  const end = Date.now()
+  const instant = Date.parse(result.assessmentTime!.replace(' ', 'T') + '+08:00')
+  assert.ok(instant <= end && instant > start - 1000)
+  assert.equal(result.status,'无法评估')
+  assert.equal(result.scope,'full')
+  assert.match(result.answer,/动态指标均无法评估/)
+})
+
+test('完整模拟接入取得七个动态数值，基线不足仅影响水位等级，缺一个雨量窗口则部分完成', async t => {
+  const settings = await configured(t,yaml => yaml
+    .replace('intervalMinutes: null','intervalMinutes: 10').replace('hourlyMeanTime: null','hourlyMeanTime: start')
+    .replace('beijingDayTotal: null','beijingDayTotal: true').replace('pressure: null',pressureBinding))
+  const f = fixture()
+  const api = f.ctx.coalApplication.services.forPlugin()
+  const original = api.call
+  f.ctx.coalApplication.services.forPlugin = () => api
+  const mock = (PointId:number,Code:string,ValueTypeId:number,Unit:string) =>
+    ({ ...point,PointId,Code,ValueTypeId,Unit,IsSum:1,Name:Unit })
+  let gap = false
+  api.call = async (service,version,op,query) => {
+    const { params,action } = query.arguments
+    if (action === 'water-point-definitions') return { source:{ complete:true }, rows:[
+      point,pressure,mock(18415652,'64018101860205LJ050100100002',18532,'mm'),
+      mock(18415659,'64018101860205MN050300400501',10501,'m³/min'),
+      mock(18415654,'64018101860205LJ050400200302',10501,'m³'),
+    ] }
+    const PointId = Number(params.pointIds)
+    if (PointId === point.PointId) return original(service,version,op,query)
+    const start = Date.parse(params.startTime.replace(' ','T') + 'Z')
+    const stamp = (minutes:number) => new Date(start+minutes*60000).toISOString().slice(0,19).replace('T',' ')
+    const count = PointId === 18415652 ? 72 : PointId === 18415659 ? 24 : 1
+    const rows = Array.from({ length: count }, (_,i) => ({
+      PointId, ValueTime:stamp(i*10), Value:1, ValueValid:1, StaTime:stamp(i*60), AvgValue:1,
+    }))
+    if (gap && count === 72) rows.shift()
+    return { source:{ complete:true }, rows }
+  }
+  const input = { ...args, scope:'dynamic' } as const
+  const full = await f.run(input,settings)
+  assert.equal(full.status,'完成')
+  assert.deepEqual(full.dynamic?.map(i => i.value),[18,36,72,0,1,0.5,1])
+  assert.equal(full.dynamic?.find(i => i.metric === 'borehole')?.grade,undefined)
+  gap = true
+  f.exec.callId = 'missing'
+  const partial = await f.run(input,settings)
+  assert.equal(partial.status,'部分完成')
+  assert.deepEqual(partial.dynamic?.map(i => i.value),[18,36,undefined,0,1,0.5,1])
+})
+
+test('矩阵路径正文展示 C1～C6，保留橙色与未核查的紧急条件', async t => {
+  const settings = await configured(t,yaml => yaml
+    .replace('pressure: null',pressureBinding)
+    .replace('waterloggedAreasFile: 积水区.csv','waterloggedAreasFile: pools.csv')
+    .replace('richnessWeight: 0.4','richnessWeight: 0.9').replace('channelWeight: 0.6','channelWeight: 0.1'))
+  const files = resolve(settings.mineCatalogFile,'../data')
+  await cp(config.staticDataDir,files,{ recursive:true })
+  const capacity = resolve(files,'疏放水前单位涌水量.csv')
+  const [header,...rows] = (await readFile(capacity,'utf8')).trim().split(/\r?\n/)
+  await writeFile(capacity,[header,...rows.map((line,i) => line.replace(/,[^,]+$/,',' + (0.060 + 0.001*i)))].join('\n'))
+  const boundary = (await readFile(resolve(files,'红柳煤矿_工作面边界坐标.csv'),'utf8')).split(/\r?\n/).filter(l => l.startsWith('I040206,'))
+  await writeFile(resolve(files,'pools.csv'),'积水区编号,顶点序号,X,Y\n' + boundary.map(l => l.replace('I040206','模拟积水区')).join('\n'))
+  const f = fixture()
+  const api = f.ctx.coalApplication.services.forPlugin()
+  f.ctx.coalApplication.services.forPlugin = () => api
+  const time = Date.UTC(2025,5,15,14,35)
+  const stamp = (offset: number) => new Date(time-offset*86400000).toISOString().slice(0,19).replace('T',' ')
+  api.call = async (_svc,_ver,_op,{ arguments:{ action, params } }) => {
+    if (action === 'water-point-definitions') return { source:{ complete:true },rows:[point,pressure] }
+    const id = Number(params.pointIds)
+    assert.ok([77,point.PointId].includes(id))
+    const rows = Array.from({ length: id === 77 ? 1 : 32 },(_,i) => ({
+      PointId:id,ValueTime:stamp(i),ValueValid:1,Value:id === 77 ? 1 : 1000,
+    })).filter(r => r.ValueTime >= params.startTime && r.ValueTime < params.endTime)
+    return { source:{ complete:true },rows }
+  }
+  const result = await f.run(args,{ ...settings,staticDataDir:files })
+  assert.equal(result.comprehensive?.method,'matrix')
+  if (result.comprehensive?.method === 'matrix') {
+    assert.equal(result.comprehensive.risk,8)
+    assert.equal(result.comprehensive.grade,3)
+    assert.ok(result.comprehensive.uncheckedRules.includes('R1'))
+  }
+  assert.match(result.answer,/橙色预警 · 乘积矩阵/)
+  assert.match(result.answer,/C1 富水性/)
+  assert.match(result.answer,/C6 导水通道/)
+  assert.match(result.answer,/涌水量增幅/)
+  assert.equal(result.distance?.value?.distanceM,0)
+})
