@@ -1,3 +1,4 @@
+import { getCurrentTime } from '../../contracts.ts'
 import type {
   DynamicAssessmentResult, MonitoringSource, RoofMapsDto, RoofWarningArgs, RoofWaterAssessmentResult,
   StaticAssessmentResult, WaterloggedAreaAssessment,
@@ -10,11 +11,13 @@ import {
 } from './dynamic-assessment.ts'
 
 export async function analyzeRoofWaterWarning(
-  settings: RoofWarningSettings, args: RoofWarningArgs, startedAt: number, signal: AbortSignal,
+  settings: RoofWarningSettings, args: RoofWarningArgs, signal: AbortSignal,
   getMonitoringAccess: () => ReturnType<typeof createMonitoringAccess>,
 ): Promise<{ assessment: RoofWaterAssessmentResult; mapData: RoofMapsDto | null }> {
   const { scope: assessmentScope = 'full', workface: workfaceCode } = args
-  const assessmentTimeMs = assessmentScope === 'static' ? null : resolveAssessmentTime(args.assessment_time, startedAt)
+  const currentTime = assessmentScope === 'static' ? null : getCurrentTime()
+  const currentAssessmentTimeMs = currentTime === null ? null : resolveAssessmentTime(undefined, currentTime)
+  const assessmentTimeMs = currentTime === null ? null : resolveAssessmentTime(args.assessment_time, currentTime)
   const assessmentTime = assessmentTimeMs === null ? null : formatPlatformCalendarTime(assessmentTimeMs)
   let unavailableReason: string | null = null
   const mineContext = await loadMineDataContext(settings, signal).catch(error => {
@@ -28,6 +31,7 @@ export async function analyzeRoofWaterWarning(
   let waterloggedAreaAssessment: WaterloggedAreaAssessment | null = null
   let comprehensiveAssessment: RoofWaterAssessmentResult['comprehensiveAssessment'] = null
   let mapData: RoofMapsDto | null = null
+  let hasMonitoringRequests = false
   let monitoringSources: MonitoringSource | null = null
   let spatialFiles: RoofWaterAssessmentResult['sources']['spatialFiles'] = []
 
@@ -43,22 +47,24 @@ export async function analyzeRoofWaterWarning(
       }
 
       if (assessmentTimeMs !== null) {
-        const borehole = await selectNearestBorehole(mine, spatial)
+        const borehole = selectNearestBorehole(mine, spatial)
         let monitoringAccess: ReturnType<typeof getMonitoringAccess> | null = null
         try {
           monitoringAccess = getMonitoringAccess()
         } catch {
           signal.throwIfAborted()
         }
-        const isCurrentAssessment = assessmentTimeMs === resolveAssessmentTime(undefined, startedAt)
+        const isCurrentAssessment = assessmentTimeMs === currentAssessmentTimeMs
         dynamicAssessment = await analyzeDynamicWarnings(
           monitoringAccess?.read ?? 'unavailable', mine, borehole, assessmentTimeMs, signal, isCurrentAssessment,
         )
-        if (assessmentScope === 'full') waterloggedAreaAssessment = await measureWaterloggedDistance(mine, spatial)
+        if (assessmentScope === 'full') waterloggedAreaAssessment = measureWaterloggedDistance(spatial)
         if (monitoringAccess) {
           try {
+            const requestedSource = monitoringAccess.buildSource()
+            hasMonitoringRequests = !!requestedSource?.requests.length
             await monitoringAccess.authorizeSources()
-            monitoringSources = monitoringAccess.buildSource()
+            monitoringSources = requestedSource
           } catch {
             signal.throwIfAborted()
             dynamicAssessment = await analyzeDynamicWarnings('unauthorized', mine, borehole, assessmentTimeMs, signal)
@@ -78,7 +84,7 @@ export async function analyzeRoofWaterWarning(
           inflow: { grade: inflow.warningGrade, unavailableReason: inflow.unavailableReason, increasePercent: inflow.increasePercent },
         })
       }
-      spatialFiles = spatial.spatialFiles()
+      spatialFiles = spatial.spatialFiles
     }
   }
 
@@ -116,6 +122,7 @@ export async function analyzeRoofWaterWarning(
       sources: {
         configurationRevision: mineContext?.mine.revision ?? null, // 矿井配置版本，用于报告溯源。
         spatialFiles, // 实际读取的空间资料及内容哈希。
+        hasMonitoringRequests, // 是否发起过监测请求，撤权时只保留此事实。
         monitoringSources, // 监测请求来源，供交付及快照读取时复核地质权限。
       },
     },

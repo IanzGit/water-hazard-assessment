@@ -167,7 +167,7 @@ export function workspaceHandler(
         const mineContext = await loadMineDataContext(config, controller.signal)
         const content = path === 'catalog'
           ? await loadMineOverview(mineContext, selectedWorkfaceCode)
-          : { rows: (await loadStaticDataTable(mineContext, table ?? '', selectedWorkfaceCode)).map(row => row.fields) }
+          : { rows: await loadStaticDataTable(mineContext, table ?? '', selectedWorkfaceCode) }
         await checkTool(ASSESSMENT_TOOL_NAME)
         // catalog 返回矿井概览，static 返回可按原始列名读取的资料行。
         return sendJson(res, content)
@@ -190,7 +190,7 @@ export function workspaceHandler(
             sources: {
               configurationRevision: sources.configurationRevision, // 报告展示的矿井配置版本。
               spatialFileNames: sources.spatialFiles.map(({ file }) => file.split(/[\\/]/).pop() ?? file),
-              hasMonitoringSource: sources.monitoringSources !== null, // 报告标注监测来源是否可用。
+              hasMonitoringRequests: sources.hasMonitoringRequests, // 报告标注是否发起过监测请求。
             },
           },
           hasMaps: item.maps !== null, // 页面据此决定是否读取独立图件。

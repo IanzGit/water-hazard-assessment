@@ -7,7 +7,8 @@ import { snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { roofWaterWarningTool as tool } from '../src/tools/analyze-roof-water-warning.ts'
 import { createRoofMapsStore } from '../src/host.ts'
 import { visibleViews } from '../src/client.ts'
-import { STATIC_CSV_SOURCE_DIR } from '../src/contracts.ts'
+import { DAY_MS, formatPlatformCalendarTime, resolveAssessmentTime } from '../src/services/roof-water-warning/dynamic-assessment.ts'
+import { getCurrentTime, STATIC_CSV_SOURCE_DIR } from '../src/contracts.ts'
 import type { RoofWarningArgs, RoofWarningToolResult } from '../src/contracts.ts'
 
 const workface = 'I040206'
@@ -93,6 +94,7 @@ test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，�
   assert.equal(Object.keys(result.assessment.staticAssessment?.partitionResults ?? {}).length,3)
   assert.ok(result.assessment.dynamicAssessment?.rainfall12h)
   assert.ok(result.assessment.dynamicAssessment?.drainage)
+  assert.equal(result.assessment.sources.hasMonitoringRequests, true)
   assert.ok(!result.assessment.sources.monitoringSources?.requests.some(request => request.path === '/Monitor/MPoint/GetPointInfo'))
   assert.equal(result.assessment.dynamicAssessment?.boreholeWaterLevel.waterLevelDropM,0.5)
   assert.deepEqual(Object.keys(result.assessment.staticAssessment!).sort(), ['descriptions', 'partitionResults'])
@@ -120,6 +122,10 @@ test('仅静态不接入平台，图件按应用、用户、会话校验，领�
   assert.equal(result.assessment.dynamicAssessment,null)
   assert.equal(result.assessment.comprehensiveAssessment,null)
   assert.equal(f.calls.length,0)
+  assert.equal(result.assessment.sources.hasMonitoringRequests, false)
+  assert.match(result.answer,/\| 富水性 · 单位涌水量 \| 0\.159383 L\/\(s·m\) \| 5 级/)
+  assert.match(result.answer,/\| 导水通道 · 保护层余量 \| -111\.1082 m \| 5 级/)
+  assert.match(result.answer,/\| 静态危险性指数 \| 5 \| 5 级/)
   assert.doesNotMatch(result.answer,/工作面总?面积|分区面积|占工作面比例|m²/)
   assert.doesNotMatch(result.answer,/工作面综合预警|综合预警依据/)
   for (const description of Object.values(result.assessment.staticAssessment!.descriptions)) {
@@ -192,6 +198,7 @@ test('来源撤权剔除动态结果，保留独立静态成果，工具撤权�
   assert.equal(result.assessment.assessmentStatus,'部分完成')
   assert.equal(Object.keys(result.assessment.staticAssessment?.partitionResults ?? {}).length,3)
   assert.equal(result.assessment.sources.monitoringSources,null)
+  assert.equal(result.assessment.sources.hasMonitoringRequests, true)
   const dynamic = result.assessment.dynamicAssessment!
   for (const indicator of Object.values(dynamic)) assert.match(indicator.unavailableReason!, /动态来源未获授权/)
   assert.equal(dynamic.boreholeWaterLevel.waterLevelDropM, null)
@@ -219,12 +226,12 @@ test('来源撤权剔除动态结果，保留独立静态成果，工具撤权�
   for (const item of [denied,bad,cancelled]) assert.equal(item.saved.length,0)
 })
 
-test('无原始资料时无法评估，默认按启动时刻执行完整评估', async () => {
+test('无原始资料时无法评估，默认按当前对话时间执行完整评估', async () => {
   const f = fixture()
-  const start = Date.now()
+  const start = getCurrentTime()
   f.revoked.add(source)
   const result = await f.run({ workface }, { ...config, staticDataDir:resolve('test/absent') })
-  const end = Date.now()
+  const end = getCurrentTime()
   const instant = Date.parse(result.assessment.assessmentTime!.replace(' ', 'T') + '+08:00')
   assert.ok(instant <= end && instant > start - 1000)
   assert.equal(result.assessment.assessmentStatus,'无法评估')
@@ -234,6 +241,18 @@ test('无原始资料时无法评估，默认按启动时刻执行完整评估',
   assert.doesNotMatch(result.answer,/蓝色预警|\| 评分项 \|/)
   assert.match(result.answer,/动态指标均无法评估/)
   assert.doesNotMatch(result.answer,/划分为|导水通道代表等级为/)
+})
+
+test('已发起监测请求但响应均不完整时仍保留请求事实，动态代表值保持缺项', async () => {
+  const f = fixture()
+  f.ctx.coalApplication.services.forPlugin = () => ({ call: async () => ({ source: { complete: false }, rows: [] }) })
+  const result = await f.run({ ...args, scope: 'dynamic' })
+  const { hasMonitoringRequests, monitoringSources } = result.assessment.sources
+  assert.equal(hasMonitoringRequests, true)
+  assert.ok(monitoringSources?.requests.length)
+  assert.ok(monitoringSources.requests.every(request => !request.complete))
+  assert.equal(result.assessment.assessmentStatus, '无法评估')
+  assert.match(result.answer,/\| 涌水量增幅 \| [^|]+ \| — \| — \|/)
 })
 
 test('动态交付六个数值，基线不足仅影响水位等级，缺一个雨量窗口则部分完成', async t => {
@@ -254,10 +273,18 @@ test('动态交付六个数值，基线不足仅影响水位等级，缺一个�
       mock(18415654,'64018101860205LJ050400200302',10501,'m³'),
     ] }
     const PointId = Number(params.pointIds)
-    if (PointId === point.PointId) return original(service,version,op,query)
+    if (PointId === point.PointId) {
+      if (!dry) return original(service,version,op,query)
+      const time = resolveAssessmentTime(undefined)
+      const rows = [time - DAY_MS, time].map((sampleTime, index) => ({
+        PointId, ValueTime: formatPlatformCalendarTime(sampleTime), ValueValid: 1, Value: 1000 - index * 0.5,
+      }))
+      return { source: { complete: true }, rows: rows.filter(row => row.ValueTime >= params.startTime && row.ValueTime < params.endTime) }
+    }
     if (PointId === 18415652) {
       if (action === 'water-point-realtime') return { source:{ complete:true }, rows:dry ? [{
-        PointId, ValueTime:'2025-06-15 14:34:30', Value:0, ValueValid:1, DevStatusId:110, ValueStatusId:1,
+        PointId, ValueTime:formatPlatformCalendarTime(resolveAssessmentTime(undefined) - 30_000),
+        Value:0, ValueValid:1, DevStatusId:110, ValueStatusId:1,
       }] : [] }
       if (dry) return { source:{ complete:true }, rows:[] }
       const rows = ['2025-06-15 02:35:00','2025-06-15 08:35:00','2025-06-15 11:35:00']

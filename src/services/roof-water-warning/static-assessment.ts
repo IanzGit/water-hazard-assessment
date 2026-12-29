@@ -1,8 +1,8 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises'
-import { STATIC_ZONE_DEFINITIONS, WARNING_NAMES, type XY, type Bounds, type GridLayout, type StaticMapKind,
+import { STATIC_ZONE_DEFINITIONS, WARNING_NAMES, ROOF_MAPS_VERSION, type XY, type Bounds, type GridLayout, type StaticMapKind,
   type RoofMapDto, type RoofMapsDto, type StaticAssessmentResult, type BoreholeSelection,
   type WaterloggedAreaAssessment } from '../../contracts.ts'
-import { asRecord, parseCoordinates, parseCsvNumber, readWaterloggedBoundaries, validateUniqueValues,
+import { asRecord, validateUniqueValues,
   calculatePolygonAreaM2, cross, isInsidePolygon, segmentsIntersect, isPointInPolygonOrOnBoundary,
   spatialIssue, type MineConfig, type AssessmentSpatialData } from './mine-data.ts'
 import { distanceWarningGrade } from './comprehensive-assessment.ts'
@@ -16,7 +16,7 @@ export async function analyzeStaticWaterHazard(
 ): Promise<StaticAssessmentResult & { mapData: RoofMapsDto | null }> {
   const registeredWorkface = mine.workfaces[workface]
   const { fractureMiningRatio, protectionFactor, spacingM, aquifer, richnessWeight, channelWeight } = registeredWorkface
-  const { boundaries, csv } = spatial
+  const { data, face, boundaryIssue } = spatial
   const hasValidHazardWeights = positive(richnessWeight) && positive(channelWeight) &&
     Math.abs(richnessWeight + channelWeight - 1) < 1e-12
 
@@ -28,20 +28,19 @@ export async function analyzeStaticWaterHazard(
   let coveredEastings: [number, number] | null = null
   let boreholeMarkers: RoofMapsDto['samples'] = []
   let predictSpecificCapacity: ReturnType<typeof buildRichnessModel> | undefined
-  let richnessIssue = boundaries.reason ?? null
-  let channelIssue = boundaries.reason ?? null
-  let hazardIssue = boundaries.reason ?? null
+  let richnessIssue = boundaryIssue
+  let channelIssue = boundaryIssue
+  let hazardIssue = boundaryIssue
 
-  if (boundaries.value) {
-    const { mineBoundary, faceBoundary } = boundaries.value
+  if (data && face && boundaryIssue === null) {
+    const { mineBoundary } = data
+    const faceBoundary = face.boundary
     // 井田图按井田裁剪，代表值只按网格与工作面相交面积加权。
     try {
-      const rows = await csv(mine.specificCapacityFile, '富水性钻孔', ['编号', 'X', 'Y', 'q'])
-      const samples = rows.map(row => {
-        const specificCapacity = parseCsvNumber(row, 'q')
-        if (!row.fields.编号 || specificCapacity < 0) throw new Error(`第${row.line}行钻孔编号缺失或 q 为负`)
-        const [eastingM, northingM] = parseCoordinates(row, 'X', 'Y')
-        return { id: row.fields.编号, eastingM, northingM, specificCapacity }
+      const samples = data.specificCapacityPoints.map(({ id, xy, specificCapacity }) => {
+        if (!id || !xy || specificCapacity === null || specificCapacity < 0) throw new Error('钻孔编号、坐标或单位涌水量无效')
+        const [eastingM, northingM] = xy
+        return { id, eastingM, northingM, specificCapacity }
       })
       validateUniqueValues(samples.map(p => p.id), '钻孔编号')
       validateUniqueValues(samples.map(p => [p.eastingM, p.northingM].join(',')), '钻孔坐标')
@@ -67,10 +66,9 @@ export async function analyzeStaticWaterHazard(
           !Number.isFinite(spacingM) || spacingM < 0 || typeof aquifer !== 'string' || !aquifer.trim()) {
         throw new Error('请核对工作面的裂采比、保护对象、间距和保护层系数')
       }
-      const samples = (await csv(registeredWorkface.thicknessFile, '煤厚', ['位置横坐标Y', '煤厚/采高(m)'])).map(row => {
-        const thicknessM = parseCsvNumber(row, '煤厚/采高(m)')
-        if (thicknessM <= 0) throw new Error(`第${row.line}行煤厚必须为正`)
-        return { eastingM: parseCsvNumber(row, '位置横坐标Y'), thicknessM }
+      const samples = face.thicknessSamples.map(({ eastingM, thicknessM }) => {
+        if (eastingM === null || thicknessM === null) throw new Error('煤厚样点的东坐标或煤厚无效')
+        return { eastingM, thicknessM }
       }).sort((a, b) => a.eastingM - b.eastingM)
       validateUniqueValues(samples.map(p => p.eastingM), '煤厚东向坐标')
       if (samples.length < 2) throw new Error('煤厚至少需要两个有效位置')
@@ -128,12 +126,12 @@ export async function analyzeStaticWaterHazard(
   const channelMap = drawPartition('channel', channelCells, workfaceGrid, coveredEastings)
   const hazardMap = drawPartition('hazard', hazardCells, workfaceGrid, coveredEastings)
   const maps = [richnessMap, channelMap, hazardMap].filter(map => map !== null)
-  const mapData: RoofMapsDto | null = boundaries.value && maps.length ? {
-    version: 3, // 前端校验的图件格式版本。
-    mine: mine.name, // 图件标题使用的矿井名称。
+  const mapData: RoofMapsDto | null = data && face && maps.length ? {
+    version: ROOF_MAPS_VERSION, // 前端校验的图件格式版本。
     workface, // 图件归属的工作面，页面据此核对研判结果。
-    mineBoundary: boundaries.value.mineBoundary, // 井田边界，限定富水性图的绘制范围。
-    faceBoundary: boundaries.value.faceBoundary, // 工作面边界及图中叠加轮廓。
+    mineBoundary: data.mineBoundary, // 井田边界，限定富水性图的绘制范围。
+    faceBoundary: face.boundary, // 目标工作面有效边界。
+    roadwayPolylines: data.roadwayPolylines, // 独立巷道折线，仅用于绘图。
     samples: boreholeMarkers, // 富水性插值钻孔的编号和位置。
     maps, // 本次可绘制的富水性、导水通道及静态危险性分区图。
   } : null
@@ -182,67 +180,56 @@ function drawPartition(kind: StaticMapKind, cells: ZoneValue[], grid: GridLayout
 
 // 积水区和长观孔空间关联
 
-export async function selectNearestBorehole(mine: MineConfig, spatial: AssessmentSpatialData): Promise<BoreholeSelection> {
-  const { boundaries } = spatial
-  const faceBoundary = boundaries.value?.faceBoundary
+export function selectNearestBorehole(mine: MineConfig, spatial: AssessmentSpatialData): BoreholeSelection {
+  const { data, face, boundaryIssue } = spatial
   const holes = asRecord(mine.boreholes)
   const ids = Object.keys(holes).sort()
   const skippedBoreholeIds: string[] = []
-  const nearest = faceBoundary && ids.length ? await spatial.read(async () => {
-    const rows = await spatial.csv(mine.monitoringCoordinatesFile, '水文监测点坐标', ['平台点号', 'X', 'Y'])
+  let nearest: { boreholeId: string; distanceM: number } | null = null
+  if (data && face && boundaryIssue === null) {
     // 平台点号对应 Code。同距按孔号排序，富水性样点和水位数据均不参与选孔。
-    let nearestBorehole: { boreholeId: string; distanceM: number } | null = null
     for (const boreholeId of ids) {
       const { code } = asRecord(holes[boreholeId])
-      const matches = rows.filter(row => row.fields.平台点号 && row.fields.平台点号 === code)
-      if (matches.length !== 1) {
+      const matches = data.monitoringStations.filter(station => station.code !== null && station.code === code)
+      const point = matches.length === 1 ? matches[0].xy : undefined
+      if (!point) {
         skippedBoreholeIds.push(boreholeId)
         continue
       }
-      let point: XY
-      try {
-        point = parseCoordinates(matches[0], 'X', 'Y')
-      } catch {
-        skippedBoreholeIds.push(boreholeId)
-        continue
-      }
-      const distanceM = pointToPolygonDistanceM(point, faceBoundary)
+      const distanceM = pointToPolygonDistanceM(point, face.boundary)
       if (!Number.isFinite(distanceM)) {
         skippedBoreholeIds.push(boreholeId)
         continue
       }
-      if (!nearestBorehole || distanceM < nearestBorehole.distanceM) nearestBorehole = { boreholeId, distanceM }
+      if (!nearest || distanceM < nearest.distanceM) nearest = { boreholeId, distanceM }
     }
-    if (!nearestBorehole) throw new Error('候选长观孔均缺少唯一有效的监测点坐标')
-    // 孔号用于定位监测点，距离是孔位到目标工作面区域的最小平面距离。
-    return nearestBorehole
-  }) : null
-
+  }
+  const unavailableReason = boundaryIssue ?? (nearest ? null : ids.length
+    ? '候选长观孔均缺少唯一有效的监测点坐标' : '未登记候选长观孔')
   return {
-    boreholeId: nearest?.value?.boreholeId ?? null, // 供动态阶段定位测点，未选出时为空。
-    distanceM: nearest?.value?.distanceM ?? null, // 到工作面区域的平面距离（m），区域内为 0。
+    boreholeId: nearest?.boreholeId ?? null, // 供动态阶段定位测点。
+    distanceM: nearest?.distanceM ?? null, // 到目标工作面的最小平面距离。
     skippedBoreholeIds, // 坐标缺失或无法确定的候选孔，供结果说明。
-    unavailableReason: boundaries.reason ?? nearest?.reason ?? (ids.length ? null : '未登记候选长观孔'), // 选孔失败原因。
+    unavailableReason,
   }
 }
 
-export async function measureWaterloggedDistance(mine: MineConfig, spatial: AssessmentSpatialData): Promise<WaterloggedAreaAssessment> {
-  const { boundaries } = spatial
-  const faceBoundary = boundaries.value?.faceBoundary
-  const nearest = faceBoundary ? await spatial.read(async () => {
-    const rows = await spatial.csv(mine.waterloggedAreasFile, '积水区边界', ['积水区编号'])
-    const distances = readWaterloggedBoundaries(rows).map(({ areaId, polygon }) => ({
-      areaId, distanceM: polygonDistanceM(faceBoundary, polygon),
-    }))
-    const closest = distances.reduce((previous, area) => area.distanceM < previous.distanceM ? area : previous)
-    if (!Number.isFinite(closest.distanceM)) throw new Error('无法计算有效的积水区距离')
-    // 最短距离对应的积水区编号和距离保留给外层分级。
-    return closest
-  }) : null
-  const areaId = nearest?.value?.areaId ?? null
-  const distanceM = nearest?.value?.distanceM ?? null
+export function measureWaterloggedDistance(spatial: AssessmentSpatialData): WaterloggedAreaAssessment {
+  const { data, face, boundaryIssue } = spatial
+  let areaId: string | null = null
+  let distanceM: number | null = null
+  let unavailableReason = boundaryIssue ?? data?.waterloggedAreaIssue ?? null
+  if (data && face && unavailableReason === null) {
+    for (const { areaId: candidateId, polygon } of data.waterloggedAreas) {
+      const candidateDistanceM = polygonDistanceM(face.boundary, polygon)
+      if (Number.isFinite(candidateDistanceM) && (distanceM === null || candidateDistanceM < distanceM)) {
+        areaId = candidateId
+        distanceM = candidateDistanceM
+      }
+    }
+    if (distanceM === null) unavailableReason = '无法计算有效的积水区距离'
+  }
   const warningGrade = distanceM === null ? null : distanceWarningGrade(distanceM)
-  const unavailableReason = boundaries.reason ?? nearest?.reason ?? null
   const description = distanceM === null || warningGrade === null ? null
     : `根据工作面完整设计范围与积水区的空间位置关系，确定最近积水区为${areaId}，` +
       `最短平面距离为 ${distanceM.toFixed(2)} m${distanceM === 0 ? '（接触或重叠）' : ''}。` +

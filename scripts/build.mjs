@@ -1,52 +1,34 @@
 import { build } from 'esbuild'
-import { copyFile, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEPLOYED_MINE_CONFIG_FILE, MINE_CONFIG_FILE, DEPLOYED_STATIC_CSV_DIR, STATIC_CSV_SOURCE_DIR } from '../src/contracts.ts'
-import { listConfiguredCsvFiles, parseMineConfig, resolveStaticCsvPath } from '../src/services/roof-water-warning/mine-data.ts'
+import { DEPLOYED_MINE_CONFIG_FILE, MINE_CONFIG_FILE, DEPLOYED_STATIC_DATA_DIR, STATIC_DATA_SOURCE_DIR } from '../src/contracts.ts'
+import { parseMineConfig, resolveStaticDataPath } from '../src/services/roof-water-warning/mine-data.ts'
 
 // 插件内 data/ 是默认维护源，构建复制到 dist，部署包沿用现有插件打包机制。
 export async function stageStaticData(root, source, catalogFile) {
-  const directory = source ?? resolve(root, STATIC_CSV_SOURCE_DIR)
-  const available = await stat(directory).then(info => info.isDirectory(), error => {
-    if (error.code !== 'ENOENT' || source !== undefined) throw error
-    return false
-  })
-  const catalogText = await readFile(catalogFile ?? join(root, MINE_CONFIG_FILE), 'utf8')
-  const files = listConfiguredCsvFiles(parseMineConfig(catalogText))
+  const directory = source ?? resolve(root, STATIC_DATA_SOURCE_DIR)
+  const catalog = catalogFile ?? join(root, MINE_CONFIG_FILE)
+  const catalogText = await readFile(catalog, 'utf8')
+  const { spatialDataFile } = parseMineConfig(catalogText)
+  const path = await resolveStaticDataPath(directory, spatialDataFile)
   const deployedCatalog = join(root, DEPLOYED_MINE_CONFIG_FILE)
-  const target = resolve(await realpath(root), DEPLOYED_STATIC_CSV_DIR)
+  const target = resolve(await realpath(root), DEPLOYED_STATIC_DATA_DIR)
   await mkdir(target, { recursive: true })
-  if (relative(target, await realpath(target))) {
-    throw new Error('构建目录不能重定向到其他位置')
+  if (relative(target, await realpath(target))) throw new Error('构建目录不能重定向到其他位置')
+  const sourcePath = relative(target, path)
+  if (sourcePath !== '..' && !sourcePath.startsWith('..' + sep) && !isAbsolute(sourcePath)) {
+    throw new Error('静态资料维护目录须独立于构建产物')
   }
-  if (available) {
-    const sourcePath = relative(target, await realpath(directory))
-    if (!sourcePath || (sourcePath !== '..' && !sourcePath.startsWith('..' + sep) && !isAbsolute(sourcePath))) throw new Error('静态 CSV 维护目录须独立于构建产物')
-  }
-  if (!available) {
-    if (source !== undefined) throw new Error('显式静态 CSV 维护路径不是目录')
-    console.warn('[water-hazard-assessment] 未找到静态 CSV 维护目录；请在交付构建提供 WATER_HAZARD_STATIC_DATA_DIR')
-  }
-  const dataFiles = new Map()
-  for (const file of files) {
-    const path = available ? await resolveStaticCsvPath(directory, file).catch(error => {
-      if (error.code !== 'ENOENT') throw error
-      console.warn('[water-hazard-assessment] 未找到静态 CSV：' + file)
-    }) : undefined
-    if (path) dataFiles.set(file, path)
-  }
-  // dist/static-data 专供构建使用。以实际产物核对，旧版 YAML 也不会留下其他矿井的资料。
+  // dist/static-data 专供构建使用，清理上版遗留资料后只复制当前 JSON。
   const outputs = await readdir(target, { recursive: true, withFileTypes: true })
   if (outputs.some(entry => entry.isSymbolicLink())) throw new Error('构建资料目录不能包含链接')
   for (const entry of outputs) {
-    if (entry.isFile() && /\.csv$/i.test(entry.name)) await rm(join(entry.parentPath, entry.name))
+    if (entry.isFile()) await rm(join(entry.parentPath, entry.name))
   }
-  for (const [file, path] of dataFiles) {
-    const output = join(target, file)
-    await mkdir(dirname(output), { recursive: true })
-    await copyFile(path, output)
-  }
+  const output = join(target, spatialDataFile)
+  await mkdir(dirname(output), { recursive: true })
+  await copyFile(path, output)
   await writeFile(deployedCatalog, catalogText)
 }
 

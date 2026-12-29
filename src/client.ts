@@ -1,6 +1,6 @@
 import { createElement as h, useEffect, useState, useSyncExternalStore } from 'react'
 import { businessResultMeta } from '@dsh-industry/analysis-runtime/contracts/task-result-event'
-import { ROOF_MAPS_ROUTE, type RoofMapsDto, type RoofMapsView } from './contracts.ts'
+import { ROOF_MAPS_ROUTE, ROOF_MAPS_VERSION, type RoofMapsDto, type RoofMapsView } from './contracts.ts'
 
 import { Icon, RoofMapCanvas } from './client/visuals.tsx'
 import { WaterHazardWorkspace } from './client/workspace.tsx'
@@ -28,7 +28,7 @@ export function RoofMaps({ session, roofMaps }: RoofMapsView) {
         })
         if (response.ok) {
           const mapDelivery: RoofMapsDto = await response.json()
-          if (!controller.signal.aborted && mapDelivery.version === 3) setMaps(mapDelivery)
+          if (!controller.signal.aborted && mapDelivery.version === ROOF_MAPS_VERSION) setMaps(mapDelivery)
         }
       } catch {
         // 图件仅在当次交付，业务结果由工具单独返回。

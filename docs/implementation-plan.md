@@ -171,7 +171,7 @@ workfaces:
 
 - `partitionResults` 的每个分项均有代表值、`grade` 和 `unavailableReason`。
 - `waterRichness.specificCapacity` 是面积加权单位涌水量，单位 L/(s·m)。`waterConductingChannel.protectionMarginM` 是面积加权保护层余量，单位 m。`staticHazard.hazardIndex` 是面积加权危险性指数。
-- `descriptions` 按同名三项交付业务依据、分区分析和工作面研判结论，未取得有效代表值或等级时对应描述为 `null`。静态函数另返 `mapData`，含版本、矿井和工作面名称、井田和工作面边界、钻孔标记、各图标题和图例、网格布局、颜色索引及适用的煤厚东向范围。
+- `descriptions` 按同名三项交付业务依据、分区分析和工作面研判结论，未取得有效代表值或等级时对应描述为 `null`。静态函数另返 `mapData`，含版本、工作面编号、井田和工作面边界、钻孔标记、各图标题和图例、网格布局、颜色索引及适用的煤厚东向范围。矿井身份由 `assessment` 交付。
 - 选孔交付 `boreholeId`、`distanceM`、`skippedBoreholeIds`、`unavailableReason`。水位计算仅对选中孔取数，保留孔号、距工作面最短距离和坐标无效候选。最近积水区交付区号、最短平面距离、等级、缺项原因和专业描述，距离为米。有效距离为零表示区域接触或重叠。
 
 ### 动态字段
@@ -193,15 +193,17 @@ workfaces:
 - 按 [Q135](requirements.md#综合成果交付修订)，评分表从同次静态、动态及积水区分项读取原始等级，计算和显示公式、评分用途共用 `contracts.ts` 的整数千分权重。综合结论和缺项信息由正文、概览和报告复用。
 - `missingIndicators` 每项含编号 `id` 和 `unavailableReason`，`uncheckedRules` 列出未能完整核查的紧急规则，`description` 供展示判定依据。
 - `RoofWaterAssessmentResult` 有 `mineId`、`mineName`、`workfaceCode`、`assessmentTime`、`assessmentScope`、`assessmentStatus`、`unavailableReason`，以及 `staticAssessment`、`dynamicAssessment`、`waterloggedAreaAssessment`、`comprehensiveAssessment`、`sources`。
-- `sources.configurationRevision` 是本次配置版本，`spatialFiles` 含实际读取的文件名及 SHA-256，`monitoringSources` 含授权的平台、来源工具及请求。每个请求保留动作、路径、参数（含实际测点 ID 或统计区间）和完整性标志。Host 根据快照中的监测来源在读取结果和图件时复核地质工具权限。
-- `RoofWarningToolResult` 为 `assessment`、`answer`、`session`、`roofMaps`、`receipt`。聊天图件交付失败时，提示写入 `answer`。工具的 `coalWaterHazard` 和 `waterWorkspace` 事件元数据继续用于聊天图件和页面回执匹配。服务端研判快照保留 `job`、`session`、`assessment`、`maps` 和完整研判来源。Host 校验权限后，研判页面响应的 `assessment.sources` 仅含 `configurationRevision`、`spatialFileNames` 和 `hasMonitoringSource`，供显示和报告导出。
+- `sources.configurationRevision` 是本次配置版本，`spatialFiles` 含实际读取的文件名及 SHA-256，`monitoringSources` 含授权的平台、来源工具及请求。每个请求保留动作、路径、参数（含实际测点 ID 或统计区间）和完整性标志。`hasMonitoringRequests` 只记录是否发起过监测请求，获取到的有效值和缺项由动态分项表达。撤权时仅保留请求是否发起的事实，监测结果和技术来源记录按现行权限处理。Host 根据快照中的监测来源在读取结果和图件时复核地质工具权限。
+- `RoofWarningToolResult` 为 `assessment`、`answer`、`session`、`roofMaps`、`receipt`。聊天图件交付失败时，提示写入 `answer`。工具的 `coalWaterHazard` 和 `waterWorkspace` 事件元数据继续用于聊天图件和页面回执匹配。服务端研判快照保留 `job`、`session`、`assessment`、`maps` 和完整研判来源。Host 校验权限后，研判页面响应的 `assessment.sources` 仅含 `configurationRevision`、`spatialFileNames` 和 `hasMonitoringRequests`，供显示和报告导出。
 - 实时查询快照含 `job`、`fetchedAt` 和 `readings`，逐条记录点号、单位、采集时间、数值和状态。历史快照另含统一 `unit`，点号使用 `job.code`，每条仅有 `time`、`value` 和 `status`。无历史记录时仍交付已获单位。Host 每页最多交付 2000 条，页面核对请求、总数和偏移。监测工具的 `receipt`、`summary`、`source` 同时用于返回和 DSH 任务保存，聊天渲染只用摘要。
 
 静态分项原先重复的 `kind/title/unit/levels` 由固定定义提供。移除独立的 `static.sources`、`spatialSources` 和可由请求记录还原的 `apis`、`data_access`、`pointIds`。原 `evidence` 中的复核数值和时间改用具名字段，文字仍用于正文和报告。页面快照去掉重复的聊天正文、聊天图件票据、图件发送告警和自身回执。
 
 ### 工作台资料和监测浏览
 
-按 [Q136](requirements.md#工作台资料与交付修订)，`MineOverview` 交付所选工作面、登记及待核实状态、地图轮廓、钻孔标记、测点和煤厚曲线样点。工作面和积水区的展示数量由边界集合计算，`boreholeCount` 单独记录包括无有效坐标的原始行数。曲线样点只有 `positionM`、`thicknessM`，优先用进尺，缺进尺时用东向坐标。无效位置无法标绘，缺厚度值在曲线上保留断点。单表详情继续按所选工作面读取原始 CSV 列。
+按 [Q136](requirements.md#工作台资料与交付修订)，`MineOverview` 交付所选工作面、登记及待核实状态、地图轮廓、钻孔标记、测点和煤厚曲线样点。工作面和积水区的展示数量由边界集合计算，`boreholeCount` 单独记录包括无有效坐标的原始行数。曲线样点只有 `positionM`、`thicknessM`。同一工作面统一用进尺，整份资料无有效进尺时统一用位置横坐标 Y。所选横坐标缺失或无效的样点不绘制，缺厚度值在曲线上保留断点。单表详情继续按所选工作面读取原始 CSV 列。
+
+聊天 Markdown 和 React 页面在 `contracts.ts` 共用静态、动态和矩阵的展示映射。静态单位涌水量最多显示六位小数，保护层余量及危险性指数最多四位，动态代表值最多六位。缺值用 `—`，有效零值显示 `0`。业务分级使用未舍入的数值，专业描述由业务函数生成并直接交付给各显示渠道。
 
 实时查询按矿井台账组织多个测点。历史查询使用配置的水文子系统目录，依选定点号定位单个测点后按需查询。监测浏览和分析取数共用底层读取和校验，浏览保留原始时间精度、有效状态和合法重复采样。
 

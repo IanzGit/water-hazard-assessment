@@ -1,5 +1,5 @@
 import React, { createElement as h, useEffect, useRef, useState } from 'react'
-import type { MineOverview, MonitoringStation, XY, RoofMapsDto, RoofMapDto } from '../contracts.ts'
+import type { MineOverview, MonitoringStation, SpatialMonitoringStation, XY, RoofMapsDto, RoofMapDto } from '../contracts.ts'
 
 const paths = {
   water: 'M12 2C10 6 4 11 4 15a8 8 0 0016 0C20 11 14 6 12 2ZM8 15a4 4 0 004 4',
@@ -40,15 +40,16 @@ export function MineMap({
 }: {
   mineOverview: MineOverview
   select: (face: string) => void
-  open: (points: MonitoringStation[]) => void
+  open: (points: (MonitoringStation | SpatialMonitoringStation)[]) => void
 }) {
   const [layers, setLayers] = useState({ faces: true, areas: true, holes: true, stations: true })
   const [view, setView] = useState({ scale: 1, x: 0, y: 0 })
   const drag = React.useRef<{ x: number; y: number; dx: number; dy: number } | null>(null)
   const moved = React.useRef(false)
   const { mineBoundary, workfaceBoundaries, selectedWorkfaceCode, registeredWorkfaceCodes, workfacesWithInvalidBoundaries,
-    waterloggedAreaBoundaries, boreholeMarkers, monitoringStations } = mineOverview
-  const coords = mineBoundary.length ? mineBoundary : Object.values(workfaceBoundaries).flat()
+    roadwayPolylines, waterloggedAreaBoundaries, boreholeMarkers, monitoringStations, unboundMonitoringStations } = mineOverview
+  const mapStations = [...monitoringStations, ...unboundMonitoringStations]
+  const coords = [...mineBoundary, ...Object.values(workfaceBoundaries).flat(), ...roadwayPolylines.flat()]
   if (!coords.length) return <section className="panel">暂无可用边界数据</section>
   function bounds(points: XY[]) {
     const xs = points.map((p) => p[0]),
@@ -67,8 +68,8 @@ export function MineMap({
     const [x, y] = project([(west + east) / 2, (south + north) / 2])
     setView({ x, y, scale: Math.min(30, 410 / (Math.max(east - west, north - south) * factor)) })
   }
-  const stationsByCoordinate = new Map<string, MonitoringStation[]>()
-  for (const station of monitoringStations) {
+  const stationsByCoordinate = new Map<string, (MonitoringStation | SpatialMonitoringStation)[]>()
+  for (const station of mapStations) {
     if (!station.xy) continue
     const coordinateKey = station.xy.join()
     const stationsAtCoordinate = stationsByCoordinate.get(coordinateKey)
@@ -81,7 +82,7 @@ export function MineMap({
     const coordinates = stationsByCoordinate.get(coordinateKey)?.[0].xy
     if (!coordinates) return []
     const [x, y] = project(coordinates)
-    return monitoringStations.filter((p) => {
+    return mapStations.filter((p) => {
       if (!p.xy) return false
       const [px, py] = project(p.xy)
       return Math.hypot(x - px, y - py) * zoomScale <= 12
@@ -182,6 +183,9 @@ export function MineMap({
                 <title>{id}</title>
               </polygon>
             ))}
+          <g data-map-layer="roadways" fill="none" stroke="#58717a" strokeOpacity=".5" strokeWidth={1 / zoomScale} pointerEvents="none">
+            {roadwayPolylines.map((line, index) => <polyline key={index} points={points(line)} />)}
+          </g>
           {layers.holes &&
             boreholeMarkers.map(({ name, xy }, i) => (
               <circle
@@ -280,9 +284,9 @@ export function renderStaticAssessmentMap(canvas: HTMLCanvasElement, width: numb
   ctx.fillRect(0, 0, width, height)
 
   const overview = map.kind === 'richness'
-  const boundary = overview ? data.mineBoundary : data.faceBoundary
-  const xs = boundary.map((p) => p[0]),
-    ys = boundary.map((p) => p[1])
+  const displayExtent = overview ? data.mineBoundary : [...data.faceBoundary, ...data.roadwayPolylines.flat()]
+  const xs = displayExtent.map((p) => p[0]),
+    ys = displayExtent.map((p) => p[1])
   const xmin = Math.min(...xs),
     xmax = Math.max(...xs),
     ymin = Math.min(...ys),
@@ -293,11 +297,13 @@ export function renderStaticAssessmentMap(canvas: HTMLCanvasElement, width: numb
     width / 2 + (x - (xmin + xmax) / 2) * scale,
     height / 2 - (y - (ymin + ymax) / 2) * scale,
   ]
-  const mine = ringPath(data.mineBoundary, project)
+  const mine = overview ? ringPath(data.mineBoundary, project) : null
   const face = ringPath(data.faceBoundary, project)
-  const scope = overview ? mine : face
-  ctx.fillStyle = neutral
-  ctx.fill(scope)
+  const scope = mine ?? face
+  if (mine) {
+    ctx.fillStyle = neutral
+    ctx.fill(mine)
+  }
   ctx.save()
   ctx.clip(scope)
   if (map.coveredEastings) {
@@ -320,9 +326,21 @@ export function renderStaticAssessmentMap(canvas: HTMLCanvasElement, width: numb
     ctx.fill(path)
   })
   ctx.restore()
-  ctx.strokeStyle = '#344353'
-  ctx.lineWidth = 1.25
-  ctx.stroke(mine)
+  // 每条巷道独立起笔。着色裁剪已结束，巷道范围不参与分区计算。
+  ctx.beginPath()
+  for (const line of data.roadwayPolylines) {
+    const [first, ...rest] = line
+    ctx.moveTo(...project(first))
+    for (const point of rest) ctx.lineTo(...project(point))
+  }
+  ctx.strokeStyle = 'rgba(45, 61, 68, .44)'
+  ctx.lineWidth = 0.75
+  ctx.stroke()
+  if (mine) {
+    ctx.strokeStyle = '#344353'
+    ctx.lineWidth = 1.25
+    ctx.stroke(mine)
+  }
   ctx.font = 'bold 12px sans-serif'
   ctx.lineJoin = 'round'
   ctx.lineWidth = 4
@@ -335,7 +353,7 @@ export function renderStaticAssessmentMap(canvas: HTMLCanvasElement, width: numb
   const [x, y] = project(data.faceBoundary[0])
   const labelX = Math.max(5, Math.min(width - ctx.measureText(data.workface).width - 5, x + 4))
   const labelY = overview ? 16 : Math.max(16, Math.min(height - 6, y - 8))
-  if (overview) {
+  if (mine) {
     ctx.font = '11px sans-serif'
     const positions = data.samples
       .map(({ id, point }) => ({ id, point: project(point) }))

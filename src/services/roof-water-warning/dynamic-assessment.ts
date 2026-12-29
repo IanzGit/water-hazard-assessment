@@ -1,11 +1,11 @@
 import type { Execution } from '../../../../../shared/plugin-contract.ts'
 import { authorizeTool } from '../../../../../shared/runtime/authorization.ts'
-import { GEOLOGY_TOOL_NAME, WARNING_NAMES } from '../../contracts.ts'
+import { GEOLOGY_TOOL_NAME, WARNING_NAMES, getCurrentTime } from '../../contracts.ts'
 import type {
   MonitoringMetric, BoreholeSelection, DynamicAssessmentResult, MonitoringSource,
   MonitoringQuery, MonitoringSnapshot,
 } from '../../contracts.ts'
-import { asRecord, loadMonitoringStationRows, type ConfigFields, type MineConfig, type MineDataContext } from './mine-data.ts'
+import { asRecord, loadPlatformStationCodes, type ConfigFields, type MineConfig, type MineDataContext } from './mine-data.ts'
 
 // 监测数据接入：仅此处处理 DSH 服务、平台响应、点号映射、来源记录及复核。
 
@@ -251,7 +251,7 @@ export function validateMonitoringQuery(input: unknown): MonitoringQuery {
     throw Error('请选择台账测点、北京时间及采样类型')
   const windowStart = parsePlatformCalendarTime(start)
   const windowEnd = parsePlatformCalendarTime(end)
-  if (windowStart.calendarMs >= windowEnd.calendarMs || windowEnd.calendarMs > resolveAssessmentTime(undefined) + 1000)
+  if (windowStart.calendarMs >= windowEnd.calendarMs || windowEnd.calendarMs > resolveAssessmentTime(undefined, Date.now()) + 1000)
     throw Error('历史查询时段无效')
   // 限制单次任务拆分出的上游请求数量，防止异常年份导致无界取数。
   if (windowEnd.calendarMs - windowStart.calendarMs > 366 * DAY_MS) throw Error('单次查询最多 366 天，请分段查询')
@@ -269,12 +269,12 @@ export async function queryMonitoring(
 ): Promise<MonitoringSnapshot> {
   const { mine, signal } = context
   const stationCodes = job.mode === 'current'
-    ? (await loadMonitoringStationRows(context)).map(row => row.fields.平台点号) : []
+    ? await loadPlatformStationCodes(context) : []
   const subSysId = Number(mine.subSysId)
   if (!Number.isFinite(subSysId)) throw Error('未配置有效的水文监测子系统')
   const pointRows = await readMonitoringApi(read, 'points', { subSysId }, signal)
   const resolveStation = (code: string) => resolvePlatformMonitoringPoint(pointRows, code)
-  const fetchedAt = formatPlatformCalendarTime(resolveAssessmentTime(undefined))
+  const fetchedAt = formatPlatformCalendarTime(resolveAssessmentTime(undefined, Date.now()))
   if (job.mode === 'current') {
     const points = stationCodes.map(resolveStation)
     const ids = points.flatMap(point => point ? [point.pointId] : [])
@@ -355,13 +355,13 @@ export async function queryMonitoring(
 
 // 动态风险计算。四类业务各自定义窗口、缺项和判据。
 
-export function resolveAssessmentTime(input: string | undefined, startedAt = Date.now()): number {
-  const startedAtCalendarMs = Math.floor(startedAt / 1000) * 1000 + BEIJING_OFFSET_MS
-  if (input === undefined || input === formatBeijingDate(startedAtCalendarMs)) return startedAtCalendarMs
+export function resolveAssessmentTime(input: string | undefined, currentTime = getCurrentTime()): number {
+  const currentTimeCalendarMs = Math.floor(currentTime / 1000) * 1000 + BEIJING_OFFSET_MS
+  if (input === undefined || input === formatBeijingDate(currentTimeCalendarMs)) return currentTimeCalendarMs
   const assessmentTimeMs = CALENDAR_DATE.test(input)
     ? parseBeijingCalendarDate(input) + DAY_MS - 1000
     : parsePlatformCalendarTime(input).calendarMs
-  if (assessmentTimeMs > startedAtCalendarMs) throw new Error('研判时刻不能晚于当前北京时间')
+  if (assessmentTimeMs > currentTimeCalendarMs) throw new Error('研判时刻不能晚于当前北京时间')
   return assessmentTimeMs
 }
 

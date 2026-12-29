@@ -1,5 +1,6 @@
 import { businessResultMeta, taskResultFromEvent } from '@dsh-industry/analysis-runtime/contracts/task-result-event'
 import {
+  ROOF_MAPS_VERSION,
   WORKSPACE_ROUTE,
   SNAPSHOT_ID_PATTERN,
   ASSESSMENT_TOOL_NAME,
@@ -161,7 +162,7 @@ export async function readSnapshot(receipt: WorkspaceTaskReceipt, signal: AbortS
     const { maps } = hasMaps
       ? await fetchWorkspaceResource<Pick<AssessmentPageSnapshot, 'maps'>>(receipt.session, path + '/maps', signal)
       : { maps: null }
-    if (hasMaps && (!maps || maps.workface !== assessment.workfaceCode || maps.version !== 3)) throw Error('研判图件不匹配')
+    if (hasMaps && (!maps || maps.workface !== assessment.workfaceCode || maps.version !== ROOF_MAPS_VERSION)) throw Error('研判图件不匹配')
     return {
       job, // 与本次回执核对过的工作面研判请求。
       session, // 与回执一致的根会话标识。

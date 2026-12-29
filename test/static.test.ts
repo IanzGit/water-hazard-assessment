@@ -90,6 +90,7 @@ test('红柳当前 CSV 复算，井田图与两张工作面图分别使用约定
   const result = await runStaticAssessment()
   const { partitionResults, descriptions, mapData } = result
   assert.deepEqual(Object.keys(result).sort(), ['descriptions', 'mapData', 'partitionResults'])
+  assert.deepEqual(Object.keys(mapData!).sort(), ['faceBoundary', 'maps', 'mineBoundary', 'samples', 'version', 'workface'])
   assert.deepEqual(Object.keys(partitionResults).sort(), ['staticHazard', 'waterConductingChannel', 'waterRichness'])
   assert.deepEqual(mapData?.maps.map(map => map.kind), ['richness', 'channel', 'hazard'])
   assert.equal(mapData?.samples.length, 13)

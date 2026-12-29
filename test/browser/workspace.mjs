@@ -273,21 +273,27 @@ try {
   const { sources, ...fullAssessment } = assessmentDelivery.assessment
   assert.ok(sources.spatialFiles.every(file => file.sha256.length === 64))
   assert.ok(sources.monitoringSources.requests.length)
+  assert.equal(sources.hasMonitoringRequests, true)
   assert.deepEqual(pageResult.assessment, {
     ...fullAssessment,
     sources: {
       configurationRevision: sources.configurationRevision,
       spatialFileNames: sources.spatialFiles.map(({ file }) => file.split(/[\\/]/).at(-1)),
-      hasMonitoringSource: true,
+      hasMonitoringRequests: true,
     },
   })
   assert.ok(assessmentDelivery.answer.includes(fullAssessment.waterloggedAreaAssessment.description))
   const staticDescriptions = Object.values(assessmentDelivery.assessment.staticAssessment.descriptions)
+  const staticMarkdownRows = assessmentDelivery.answer.split('### 静态试算')[1].split('### 动态评估')[0]
+    .split('\n').filter(line => line.startsWith('|')).slice(2)
+    .map(line => line.split('|').slice(1, 4).map(cell => cell.trim()))
   const areaStatistics = /工作面总?面积|分区面积|占工作面比例|m²/
   async function checkStaticPresentation(container) {
     const analysis = container.locator('details[open]').filter({ hasText: '静态研判分析' })
     await analysis.waitFor()
     assert.deepEqual(await analysis.locator('p').allTextContents(), staticDescriptions)
+    const rows = container.getByRole('table').filter({ hasText: '静态指标' }).locator('tbody tr')
+    assert.deepEqual(await rows.evaluateAll(items => items.map(row => Array.from(row.cells, cell => cell.textContent))), staticMarkdownRows)
     assert.doesNotMatch(await container.innerText(), areaStatistics)
   }
   const overviewConclusion = await page.locator('.overview .summary').innerText()
@@ -338,6 +344,14 @@ try {
   const overviewDynamicTable = page.getByRole('table').filter({ hasText: '动态指标' })
   const overviewDynamicRows = await overviewDynamicTable.locator('tbody tr').allTextContents()
   assert.equal(overviewDynamicRows.length, 6)
+  const dynamicMarkdownRows = assessmentDelivery.answer.split('### 动态评估')[1].split('#### 动态研判分析')[0]
+    .split('\n').filter(line => line.startsWith('|')).slice(2)
+    .map(line => {
+      const [, title, , value, grade] = line.split('|')
+      return [title.trim(), value.trim(), grade.trim()]
+    })
+  assert.deepEqual(await overviewDynamicTable.locator('tbody tr').evaluateAll(items => items.map(row =>
+    Array.from(row.cells, cell => cell.textContent))), dynamicMarkdownRows)
   async function checkDynamicPresentation(container) {
     const table = container.getByRole('table').filter({ hasText: '动态指标' })
     assert.deepEqual(await table.getByRole('columnheader').allTextContents(), ['动态指标', '代表值', '判定等级'])
@@ -365,6 +379,7 @@ try {
   await click('分析报告')
   await page.locator('article canvas').first().waitFor()
   assert.equal(await page.locator('article canvas').count(), 3)
+  await page.locator('article').getByText('本次已发起监测请求。观测结果及缺项详见动态评估。', { exact: true }).waitFor()
   assert.equal(await page.locator('article .summary').innerText(), overviewConclusion)
   await checkComprehensivePresentation(page.locator('article'), emergency)
   await checkStaticPresentation(page.locator('article'))
@@ -376,6 +391,7 @@ try {
   if (process.env.WH_VERIFY_DELAY) {
     await new Promise(resolveDelay => setTimeout(resolveDelay, 61000))
     assert.equal(ctx.coalWaterHazard.roofMaps.take(owner, assessmentDelivery.roofMaps), undefined)
+    console.log('聊天图件票据已过期，继续验证独立报告导出')
   }
   await page.locator('article summary').first().click()
   const event = page.waitForEvent('download')

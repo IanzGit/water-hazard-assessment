@@ -3,7 +3,7 @@ import { Icon, MineMap } from './visuals.tsx'
 import { fetchWorkspaceResource } from './workspace-api.ts'
 import type {
   MineOverview, WorkspaceTaskRequest, StaticDataTable, CurrentMonitoringSnapshot, HistoryMonitoringSnapshot,
-  CurrentMonitoringReading, StaticDataRow, MonitoringStation,
+  CurrentMonitoringReading, StaticDataRow, MonitoringStation, SpatialMonitoringStation,
 } from '../contracts.ts'
 
 const STATIC_DATA_LABELS = {
@@ -17,7 +17,8 @@ const STATIC_DATA_LABELS = {
 const BEIJING_OFFSET_MS = 8 * 3_600_000
 const DAY_MS = 24 * 3_600_000
 const formatBeijingInputTime = (epochMs: number) => new Date(epochMs + BEIJING_OFFSET_MS).toISOString().slice(0, 19)
-type Drawer = { table: StaticDataTable } | { points: MonitoringStation[] } | { point: MonitoringStation }
+type MapStation = MonitoringStation | SpatialMonitoringStation
+type Drawer = { table: StaticDataTable } | { points: MapStation[] } | { point: MapStation }
 type Actions = { busy: string; run: (job: WorkspaceTaskRequest) => void }
 function StaticDetail({ table, session, workfaceCode }: { table: StaticDataTable; session: string; workfaceCode: string }) {
   const [tableRows, setTableRows] = useState<StaticDataRow[]>(),
@@ -140,9 +141,9 @@ function StationList({
   values,
   open,
 }: {
-  points: MonitoringStation[]
+  points: MapStation[]
   values: Map<string, CurrentMonitoringReading>
-  open: (p: MonitoringStation) => void
+  open: (p: MapStation) => void
 }) {
   const [kind, filter] = useState('')
   return (
@@ -155,10 +156,10 @@ function StationList({
       </select>
       {points
         .filter((p) => !kind || p.kind === kind)
-        .map((p) => {
-          const row = values.get(p.code)
+        .map((p, index) => {
+          const row = p.code === null ? undefined : values.get(p.code)
           return (
-            <button key={p.code} className="item" onClick={() => open(p)}>
+            <button key={p.code ?? index} className="item" onClick={() => open(p)}>
               <span>
                 {p.name}
                 <small>
@@ -166,7 +167,7 @@ function StationList({
                 </small>
               </span>
               <span>
-                {row?.status === '有效' ? row.value + ' ' + row.unit : row?.status || '尚未获取'}
+                {row?.status === '有效' ? row.value + ' ' + row.unit : row?.status || (p.code === null ? '仅图纸测点' : '尚未获取')}
                 <small>{row?.time}</small>
               </span>
               <Icon name="next" />
@@ -332,7 +333,7 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
           <div className="drawer">
             <div className="sectionTitle">
               <h3>
-                {'point' in panel ? panel.point.name : 'points' in panel ? '监测点台账' : STATIC_DATA_LABELS[panel.table]}
+                {'point' in panel ? panel.point.name : 'points' in panel ? '水文测点' : STATIC_DATA_LABELS[panel.table]}
               </h3>
               <button aria-label="关闭" onClick={() => dialog.current?.close()}>
                 ×
@@ -347,6 +348,8 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
               <StaticDetail session={session} table={panel.table} workfaceCode={selectedWorkfaceCode} />
             ) : 'points' in panel ? (
               <StationList points={panel.points} values={values} open={(point) => open({ point })} />
+            ) : panel.point.code === null ? (
+              <p>该测点仅有图纸坐标，未绑定平台点号。</p>
             ) : (
               <StationHistory point={panel.point} historySnapshot={history} run={run} busy={busy} />
             )}

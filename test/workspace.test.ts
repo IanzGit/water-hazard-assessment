@@ -61,11 +61,14 @@ test('煤厚明细只读取对应 CSV，登记无边界及井田外边界均不�
   await writeFile(join(directory, 'mines.yaml'), [
     'mineId: fixture', 'name: 本地夹具', 'mineBoundaryFile: mine.csv', 'workfaceBoundaryFile: face.csv',
     'specificCapacityFile: holes.csv',
-    'workfaces:', '  F1: {thicknessFile: coal.csv}', '  F2: {thicknessFile: coal.csv}',
+    'workfaces:', '  F1: {thicknessFile: coal.csv}', '  F2: {thicknessFile: coal-y.csv}',
   ].join('\n'))
   await writeFile(join(directory, 'coal.csv'), [
     '位置横坐标Y,煤厚/采高(m),回采进尺(m),备注', '70,2,0,进尺优先', '50,,10,保留缺项',
-    '40,3,,坐标回退', '30,无效,,保留折线缺口', '60,4,无效,不使用无效进尺',
+    '40,3,,缺进尺不混入坐标', '30,无效,20,保留折线缺口', '60,4,无效,不使用无效进尺',
+  ].join('\n'))
+  await writeFile(join(directory, 'coal-y.csv'), [
+    '位置横坐标Y,煤厚/采高(m),回采进尺(m)', '40,3,', '30,无效,无效', ',2,',
   ].join('\n'))
   await writeFile(join(directory, 'holes.csv'), '编号,X,Y,q\nA,1,2,0.1\nB,,2,0.2')
   const mineContext = await loadMineDataContext({
@@ -94,7 +97,10 @@ test('煤厚明细只读取对应 CSV，登记无边界及井田外边界均不�
   assert.equal(overview.boreholeCount, 2)
   assert.deepEqual(overview.boreholeMarkers, [{ name: 'A', xy: [1, 2] }])
   assert.deepEqual(overview.coalThicknessSamples, [
-    { positionM: 0, thicknessM: 2 }, { positionM: 10, thicknessM: null },
+    { positionM: 0, thicknessM: 2 }, { positionM: 10, thicknessM: null }, { positionM: 20, thicknessM: null },
+  ])
+  const positionOverview = await loadMineOverview(mineContext, 'F2')
+  assert.deepEqual(positionOverview.coalThicknessSamples, [
     { positionM: 30, thicknessM: null }, { positionM: 40, thicknessM: 3 },
   ])
 })

@@ -1,11 +1,7 @@
 mineId: hongliu
 name: 红柳煤矿
 platformUnitId: 10001
-mineBoundaryFile: 红柳煤矿_井田边界坐标.csv
-workfaceBoundaryFile: 红柳煤矿_工作面边界坐标.csv
-specificCapacityFile: 疏放水前单位涌水量.csv
-waterloggedAreasFile: 积水区.csv
-monitoringCoordinatesFile: 红柳煤矿_水文监测点坐标.csv
+spatialDataFile: 红柳煤矿水害研判基础空间数据.json
 
 # 矿井水文监测测点。
 subSysId: 1025
@@ -25,7 +21,6 @@ boreholes:
 
 workfaces:
   I040206:
-    thicknessFile: I040206工作面回采进尺与煤厚.csv
     # I040206 试算，局部煤厚作采高，保护层系数为类比值，间距为参考均值。
     fractureMiningRatio: 19.04
     protectionFactor: 7
