@@ -2,8 +2,8 @@ import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 import { build } from 'esbuild'
 import { createRoofMapsStore, roofMapsHandler } from '../../src/host.ts'
-import { ROOF_MAPS_ROUTE, STATIC_CSV_SOURCE_DIR } from '../../src/services/roof-water-warning/config.ts'
-import { loadMineCatalog } from '../../src/services/roof-water-warning/mine-catalog.ts'
+import { ROOF_MAPS_ROUTE, STATIC_CSV_SOURCE_DIR } from '../../src/contracts.ts'
+import { loadMineDataContext, loadAssessmentSpatialData } from '../../src/services/roof-water-warning/mine-data.ts'
 import { analyzeStaticWaterHazard } from '../../src/services/roof-water-warning/static-assessment.ts'
 
 // 只在回环地址提供本地夹具。服务端模拟可信会话，图件计算、领取和渲染使用插件实现。
@@ -12,8 +12,12 @@ const store = createRoofMapsStore()
 const handler = roofMapsHandler({
   async authorize(_, session) { if (session !== owner.sessionId) throw new Error('其他会话') },
 }, { async binding() { return owner } }, owner.appId, store)
-const mine = await loadMineCatalog('mines.yaml')
-const result = await analyzeStaticWaterHazard(mine, 'I040206', resolve(STATIC_CSV_SOURCE_DIR), new AbortController().signal)
+const signal = new AbortController().signal
+const mineContext = await loadMineDataContext({
+  appId: 'local', pluginRoot: process.cwd(), mineCatalogFile: resolve('mines.yaml'), staticDataDir: resolve(STATIC_CSV_SOURCE_DIR),
+}, signal)
+const spatial = await loadAssessmentSpatialData(mineContext, 'I040206')
+const result = await analyzeStaticWaterHazard(mineContext.mine, 'I040206', spatial, signal)
 if (result.mapData?.maps.length !== 3) throw new Error('请检查本地静态资料')
 
 const bundle = await build({

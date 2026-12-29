@@ -1,9 +1,9 @@
 import { createElement as h, useEffect, useState, useSyncExternalStore } from 'react'
 import { businessResultMeta } from '@dsh-industry/analysis-runtime/contracts/task-result-event'
-import { ROOF_MAPS_ROUTE, type RoofMapsDto, type RoofMapsView } from './services/roof-water-warning/config.ts'
+import { ROOF_MAPS_ROUTE, type RoofMapsDto, type RoofMapsView } from './contracts.ts'
 
-import { RoofMapCanvas } from './client/maps.ts'
-import { registerWorkspace } from './client/workspace.tsx'
+import { Icon, RoofMapCanvas } from './client/visuals.tsx'
+import { WaterHazardWorkspace } from './client/workspace.tsx'
 
 export type DeliveredView = { seq: number; value: RoofMapsView }
 
@@ -17,9 +17,9 @@ export function buildRoofMapsUrl(session: string, id: string) {
 }
 
 export function RoofMaps({ session, roofMaps }: RoofMapsView) {
-  const [data, setData] = useState<RoofMapsDto>()
+  const [maps, setMaps] = useState<RoofMapsDto>()
   useEffect(() => {
-    setData(undefined)
+    setMaps(undefined)
     const controller = new AbortController()
     void (async () => {
       try {
@@ -27,8 +27,8 @@ export function RoofMaps({ session, roofMaps }: RoofMapsView) {
           credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
         })
         if (response.ok) {
-          const value: RoofMapsDto = await response.json()
-          if (!controller.signal.aborted && value.version === 3) setData(value)
+          const mapDelivery: RoofMapsDto = await response.json()
+          if (!controller.signal.aborted && mapDelivery.version === 3) setMaps(mapDelivery)
         }
       } catch {
         // 图件仅在当次交付，业务结果由工具单独返回。
@@ -37,11 +37,11 @@ export function RoofMaps({ session, roofMaps }: RoofMapsView) {
     return () => controller.abort()
   }, [session, roofMaps])
 
-  if (!data) return null
-  const title = `${data.workface} 顶板水害静态分区试算`
+  if (!maps) return null
+  const title = `${maps.workface} 顶板水害静态分区试算`
   return h('section', { 'aria-label': title, style: { marginTop: 12, overflowWrap: 'anywhere' } },
     h('h4', null, title),
-    h(RoofMapGrid, { data }),
+    h(RoofMapGrid, { data: maps }),
   )
 }
 
@@ -61,10 +61,11 @@ export function visibleViews(session: string, delivered: DeliveredView[], seq: n
 }
 
 export const inject = ['slots', 'uiConversation', 'sessions']
-const key = 'coalWaterHazardResults'
+const CHAT_MAP_EVENT_KIND = 'coalWaterHazardResults'
+const WORKSPACE_PANEL_ID = 'coal-water-hazard-workspace'
 
-function Tail(props: any) {
-  const source = props.turn.data.source(key)
+function ChatRoofMaps(props: any) {
+  const source = props.turn.data.source(CHAT_MAP_EVENT_KIND)
   const delivered =
     useSyncExternalStore<DeliveredView[] | undefined>(source.subscribe, source.getSnapshot, source.getSnapshot) ?? []
   return h('div', { className: 'coal-water-hazard' }, visibleViews(props.sessionId, delivered, props.seq).map(value =>
@@ -72,35 +73,42 @@ function Tail(props: any) {
   ))
 }
 export function apply(ctx: any) {
-  registerWorkspace(ctx)
+  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+    name: 'sidebar.panellist', id: WORKSPACE_PANEL_ID, label: '水害研判', order: 36,
+  }, (props: { size?: number }) => h(Icon, { name: 'water', size: props?.size ?? 18 })))
+  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: WORKSPACE_PANEL_ID },
+    () => h(WaterHazardWorkspace, { sessions: ctx.sessions }),
+  ))
   ctx.uiConversation.events.register({
-    kind: key,
+    kind: CHAT_MAP_EVENT_KIND,
     match: (event: any) =>
       deliveredView(event) ? { id: String(event.data.turn), role: 'start' } : null,
     start: (_: any, match: any) => ({
       turn: match.event.data.turn,
       items: [{ seq: match.event.seq, value: deliveredView(match.event) }],
     }),
-    update: (context: any, match: any) => ({
-      turn: context.state.turn,
-      items: [
-        ...context.state.items.filter(
-          (item: any) => item.value.roofMaps !== deliveredView(match.event)!.roofMaps,
-        ),
-        { seq: match.event.seq, value: deliveredView(match.event) },
-      ],
-    }),
+    update: (context: any, match: any) => {
+      const deliveredMaps = deliveredView(match.event)
+      if (!deliveredMaps) return context.state
+      return {
+        turn: context.state.turn,
+        items: [
+          ...context.state.items.filter((item: DeliveredView) => item.value.roofMaps !== deliveredMaps.roofMaps),
+          { seq: match.event.seq, value: deliveredMaps },
+        ],
+      }
+    },
     buildLocationData: (context: any, scope: string, previous: any) =>
       scope === 'turn'
         ? previous?.value === context.state.items
           ? previous
-          : { kind: 'turn', turn: context.state.turn, key, value: context.state.items }
+          : { kind: 'turn', turn: context.state.turn, key: CHAT_MAP_EVENT_KIND, value: context.state.items }
         : null,
   })
   ctx.slots.inject('conversation.chat.turnTail', () =>
     ctx.slots.register(
       { name: 'conversation.chat.turnTail', id: '@coal/water-hazard-assessment', order: 95 },
-      Tail,
+      ChatRoofMaps,
     ),
   )
 }

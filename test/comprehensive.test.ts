@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  assessComprehensive, distanceWarningGrade, matrixWarningGrade, scoreNames, waterSourceFormula, waterSourceLevelOf,
+  assessComprehensive, distanceWarningGrade, matrixWarningGrade, waterSourceLevelOf,
 } from '../src/services/roof-water-warning/comprehensive-assessment.ts'
+import { ASSESSMENT_SCORE_NAMES, WATER_SOURCE_FORMULA } from '../src/contracts.ts'
 
 const grade = (grade?: number) => ({ grade })
 const example = {
@@ -14,7 +15,7 @@ test('矩阵按四项水源权重计算，保留原编号、通道换算和分�
   const result = assessComprehensive(example)
   assert.equal(result.method, 'matrix')
   if (result.method !== 'matrix') return
-  assert.equal(waterSourceFormula,'S1 = 0.067×C1 + 0.144×C3 + 0.067×C4 + 0.144×C5')
+  assert.equal(WATER_SOURCE_FORMULA,'S1 = 0.067×C1 + 0.144×C3 + 0.067×C4 + 0.144×C5')
   assert.deepEqual(result.scores.map(i => [i.id,i.score,i.role]), [
     ['C1',4,'S1 权重 0.067'], ['C3',3,'S1 权重 0.144'], ['C4',2,'S1 权重 0.067'],
     ['C5',1,'S1 权重 0.144'], ['C6',4,'通道档位'],
@@ -31,7 +32,7 @@ test('保留 0 分，评分缺项不补零，矩阵输入齐全且紧急条件�
   if (zero.method === 'matrix') assert.equal(zero.waterSourceIndex,.700)
   assert.ok(zero.missing.some(m => m.includes('涌水')))
   assert.ok(zero.uncheckedRules.includes('R1'))
-  for (const [id,name] of Object.entries(scoreNames)) {
+  for (const [id,name] of Object.entries(ASSESSMENT_SCORE_NAMES)) {
     const missing = assessComprehensive({ ...example, [id]:{ reason:'分项无法评级' } })
     assert.equal(missing.method,'unavailable')
     assert.deepEqual(missing.missing,[name + '：分项无法评级'])

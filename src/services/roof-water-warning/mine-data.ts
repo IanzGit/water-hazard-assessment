@@ -1,0 +1,463 @@
+import { createHash } from 'node:crypto'
+import { readFile, realpath } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { parseDocument } from 'yaml'
+import { z } from 'zod'
+import {
+  MINE_ID_PATTERN, WORKFACE_CODE_PATTERN, DEPLOYED_MINE_CONFIG_FILE, DEPLOYED_STATIC_CSV_DIR,
+  type XY, type StaticResult, type SpatialValue, type MineOverview, type StaticDataTable, type MonitoringStation,
+} from '../../contracts.ts'
+
+const REQUIRED_TEXT = z.string().trim().min(1)
+const RELATIVE_CSV_PATH_SCHEMA = REQUIRED_TEXT.regex(/^(?:[^/\\:<>|?*"\u0000-\u001F]+\/)*[^/\\:<>|?*"\u0000-\u001F]+\.csv$/)
+  .refine(file => file.split('/').every(part => part !== '.' && part !== '..' && !/[ .]$/.test(part)), 'CSV 须为资料目录内的相对路径')
+
+export type ConfigFields = Record<string, unknown>
+export type MineConfig = ConfigFields & {
+  mineId: string
+  name: string
+  workfaces: Record<string, ConfigFields>
+  revision: string
+}
+
+export function asRecord(value: unknown): ConfigFields {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as ConfigFields : {}
+}
+
+// 目录只核对身份与登记关系。具体参数在选定工作面与分项后读取。
+export function parseMineConfig(yamlText: string): MineConfig {
+  const document = parseDocument(yamlText)
+  if (document.errors.length) throw new Error('矿井配置格式无效或存在重复键')
+  const raw = asRecord(document.toJS({ maxAliasCount: 0 }))
+  const { mineId, name } = z.object({ mineId: z.string().regex(MINE_ID_PATTERN), name: REQUIRED_TEXT }).parse(raw)
+  const workfaces: Record<string, ConfigFields> = Object.create(null)
+  for (const [id, workface] of Object.entries(asRecord(raw.workfaces))) {
+    const key = id.trim().toUpperCase()
+    if (!WORKFACE_CODE_PATTERN.test(key) || Object.hasOwn(workfaces, key)) throw new Error('工作面编号无效或重复')
+    workfaces[key] = asRecord(workface)
+  }
+  if (!Object.keys(workfaces).length) throw new Error('未登记工作面')
+  return { ...raw, mineId, name, workfaces, revision: createHash('sha256').update(yamlText).digest('hex') }
+}
+
+export async function loadMineConfig(file: string, signal?: AbortSignal) {
+  return parseMineConfig(await readFile(file, { encoding: 'utf8', signal }))
+}
+
+export function findAssessmentTarget(
+  catalog: MineConfig, workface: string, mine?: string,
+) {
+  const selectors = [catalog.mineId, catalog.name]
+  if (Number.isSafeInteger(catalog.platformUnitId)) selectors.push(String(catalog.platformUnitId))
+  if (mine !== undefined && !selectors.some(id => id.toLowerCase() === mine.trim().toLowerCase())) {
+    return { error: '指定矿井与本次部署不符。' } as const
+  }
+  const face = catalog.workfaces[workface]
+  if (!face) return { error: '该工作面未在本矿登记。' } as const
+  return { face }
+}
+
+// 构建时只收集打包需要的文件名，绝不从业务输入读取路径。
+export function listConfiguredCsvFiles(mine: MineConfig): Set<string> {
+  const files = [mine.mineBoundaryFile, mine.workfaceBoundaryFile, mine.specificCapacityFile, mine.waterloggedAreasFile,
+    mine.monitoringCoordinatesFile,
+    ...Object.values(mine.workfaces).map(face => face.thicknessFile)]
+  return new Set(files.filter(file => file != null).map(file => RELATIVE_CSV_PATH_SCHEMA.parse(file)))
+}
+
+/** 静态资料允许分目录维护，但不跟随资料目录之外的符号链接。 */
+export async function resolveStaticCsvPath(directory: string, file: unknown): Promise<string> {
+  const root = await realpath(directory)
+  const target = await realpath(resolve(root, RELATIVE_CSV_PATH_SCHEMA.parse(file)))
+  const subpath = relative(root, target)
+  if (!subpath || subpath === '..' || subpath.startsWith(`..${sep}`) || isAbsolute(subpath)) {
+    throw new Error('静态资料路径超出维护目录')
+  }
+  return target
+}
+
+export type RoofWarningSettings = {
+  appId: string; pluginRoot: string; staticDataDir?: string; mineCatalogFile?: string; allowedMineIds?: readonly string[]
+}
+
+// 可信部署配置及本次 CSV 读取边界
+export async function loadMineDataContext(settings: RoofWarningSettings, signal: AbortSignal) {
+  const configPath = settings.mineCatalogFile ?? join(settings.pluginRoot, DEPLOYED_MINE_CONFIG_FILE)
+  const csvDirectory = settings.staticDataDir ?? join(settings.pluginRoot, DEPLOYED_STATIC_CSV_DIR)
+  if (!isAbsolute(configPath) || !isAbsolute(csvDirectory)) throw new Error('资料目录配置无效')
+  const allowedMineIds = settings.allowedMineIds
+  if (allowedMineIds !== undefined && (!Array.isArray(allowedMineIds) ||
+      allowedMineIds.some(id => typeof id !== 'string' || !MINE_ID_PATTERN.test(id)))) {
+    throw new Error('矿井部署范围无效')
+  }
+  const mine = await loadMineConfig(configPath, signal).catch(() => {
+    signal.throwIfAborted()
+    throw new Error('无法读取本矿配置，请检查配置文件与工作面登记。')
+  })
+  if (allowedMineIds !== undefined && !allowedMineIds.includes(mine.mineId)) {
+    throw new Error('本次部署未开放该矿井。')
+  }
+
+  async function readCsv(file: unknown, label: string, requiredColumns: string[], sources?: StaticResult['sources']) {
+    if (typeof file !== 'string' || !file) throw new Error(label + '未配置')
+    const filePath = await resolveStaticCsvPath(csvDirectory, file).catch(() => {
+      signal.throwIfAborted()
+      throw new Error(label + '路径无效或文件缺失')
+    })
+    const bytes = await readFile(filePath, { signal }).catch(() => {
+      signal.throwIfAborted()
+      throw new Error(label + '读取失败')
+    })
+    sources?.push({ file, sha256: createHash('sha256').update(bytes).digest('hex') })
+    return parseCsvRows(bytes.toString('utf8'), label, requiredColumns)
+  }
+  return { mine, signal, readCsv }
+}
+
+export type MineDataContext = Awaited<ReturnType<typeof loadMineDataContext>>
+type CsvRow = { line: number; fields: Record<string, string> }
+
+// 首页摘要和单表浏览
+const STATIC_DATA_TABLES = {
+  mine: { label: '井田边界', file: 'mineBoundaryFile', columns: ['点号', 'X', 'Y'] },
+  faces: { label: '工作面边界', file: 'workfaceBoundaryFile', columns: ['工作面编号', '顶点序号', 'X', 'Y'] },
+  holes: { label: '富水性钻孔', file: 'specificCapacityFile', columns: ['编号', 'X', 'Y', 'q'] },
+  areas: { label: '积水区边界', file: 'waterloggedAreasFile', columns: ['积水区编号'] },
+  stations: { label: '水文监测点坐标', file: 'monitoringCoordinatesFile', columns: ['平台点号'] },
+  coal: { label: '煤厚', file: 'thicknessFile', columns: ['位置横坐标Y', '煤厚/采高(m)'] },
+}
+
+export async function loadStaticDataTable(context: MineDataContext, tableName: string, workfaceCode?: string | null) {
+  if (!Object.hasOwn(STATIC_DATA_TABLES, tableName)) throw new Error('资料类型无效')
+  if (tableName === 'stations') return loadMonitoringStationRows(context)
+  const { mine, readCsv } = context
+  const table = STATIC_DATA_TABLES[tableName as StaticDataTable]
+  const selectedWorkfaceCode = workfaceCode ?? Object.keys(mine.workfaces)[0]
+  const file = tableName === 'coal' ? mine.workfaces[selectedWorkfaceCode]?.thicknessFile : mine[table.file]
+  return readCsv(file, table.label, table.columns)
+}
+
+export async function loadMonitoringStationRows(context: MineDataContext) {
+  const { label, columns } = STATIC_DATA_TABLES.stations
+  const rows = await context.readCsv(context.mine.monitoringCoordinatesFile, label, columns)
+  return rows.filter(row => row.fields.平台点号)
+}
+
+function groupBoundaryRows(rows: CsvRow[], idColumn: string) {
+  const rowsByBoundaryId = new Map<string, CsvRow[]>()
+  for (const row of rows) {
+    const boundaryId = row.fields[idColumn].toUpperCase()
+    const boundaryRows = rowsByBoundaryId.get(boundaryId)
+    if (boundaryRows) boundaryRows.push(row)
+    else rowsByBoundaryId.set(boundaryId, [row])
+  }
+  return rowsByBoundaryId
+}
+
+function readDisplayCoordinates(row: CsvRow): XY | undefined {
+  try {
+    return parseCoordinates(row, 'X', 'Y')
+  } catch {
+    return undefined
+  }
+}
+
+export async function loadMineOverview(context: MineDataContext, workfaceCode: string | null): Promise<MineOverview> {
+  const { mine, signal } = context
+  const registeredWorkfaceCodes = Object.keys(mine.workfaces)
+  const selectedWorkfaceCode = workfaceCode ?? registeredWorkfaceCodes[0]
+  const selectedWorkface = mine.workfaces[selectedWorkfaceCode]
+  const warnings: string[] = []
+  const loadOverviewTable = (table: StaticDataTable) => loadStaticDataTable(context, table, selectedWorkfaceCode).catch(error => {
+    warnings.push(spatialIssue(error, signal))
+    return []
+  })
+  // 首页需要地图、台账和当前工作面煤厚曲线。明细行仅由单表路由读取。
+  const [mineRows, workfaceRows, boreholeRows, waterloggedAreaRows, stationRows, thicknessRows] = await Promise.all([
+    loadOverviewTable('mine'), loadOverviewTable('faces'), loadOverviewTable('holes'),
+    loadOverviewTable('areas'), loadOverviewTable('stations'), selectedWorkface ? loadOverviewTable('coal') : [],
+  ])
+  let mineBoundary: XY[] = []
+  if (mineRows.length) {
+    try {
+      mineBoundary = parseBoundary(mineRows, '点号')
+    } catch (error) {
+      warnings.push('井田边界不可用：' + spatialIssue(error, signal))
+    }
+  }
+  const workfaceBoundaries: Record<string, XY[]> = Object.create(null)
+  const workfacesWithInvalidBoundaries = new Set(registeredWorkfaceCodes)
+  for (const [code, boundaryRows] of groupBoundaryRows(workfaceRows, '工作面编号')) {
+    if (!code) continue
+    try {
+      const polygon = parseBoundary(boundaryRows, '顶点序号')
+      if (!mineBoundary.length || !isPolygonContained(polygon, mineBoundary)) {
+        throw new Error('无法核实工作面位于井田内')
+      }
+      workfaceBoundaries[code] = polygon
+      workfacesWithInvalidBoundaries.delete(code)
+    } catch {
+      workfacesWithInvalidBoundaries.add(code)
+      const polyline = [...boundaryRows]
+        .sort((first, second) => Number(first.fields.顶点序号) - Number(second.fields.顶点序号))
+        .map(readDisplayCoordinates)
+      if (polyline.length >= 2 && polyline.every(point => point !== undefined)) workfaceBoundaries[code] = polyline
+    }
+  }
+  const waterloggedBoundaries: Record<string, XY[]> = Object.create(null)
+  for (const [areaId, boundaryRows] of groupBoundaryRows(waterloggedAreaRows, '积水区编号')) {
+    try {
+      waterloggedBoundaries[areaId] = parseWaterloggedBoundary(areaId, boundaryRows)
+    } catch (error) {
+      warnings.push(spatialIssue(error, signal))
+    }
+  }
+  const monitoringStations: MonitoringStation[] = stationRows.map(row => ({
+    code: row.fields.平台点号,
+    name: row.fields.平台测点名称 || row.fields.平台点号,
+    kind: row.fields.定义类型,
+    unit: row.fields.单位,
+    xy: readDisplayCoordinates(row),
+  }))
+  const primaryMonitoringStations = [
+    ['降雨', mine.rainfall], ['矿井涌水', mine.inflow], ['当日排水', mine.drainage],
+    ...Object.entries(asRecord(mine.boreholes)).map(([id, binding]) => [id + ' 水位', binding]),
+  ].flatMap(([name, binding]) => {
+    const { code } = asRecord(binding)
+    return typeof code === 'string' && monitoringStations.some(station => station.code === code)
+      ? [{ name: String(name), code }] : []
+  })
+  return {
+    name: mine.name, revision: mine.revision, registered: registeredWorkfaceCodes, current: selectedWorkfaceCode,
+    aquifer: String(selectedWorkface?.aquifer ?? ''), warnings, unverified: [...workfacesWithInvalidBoundaries],
+    counts: {
+      mine: mineBoundary.length, faces: Object.keys(workfaceBoundaries).length,
+      areas: Object.keys(waterloggedBoundaries).length, stations: monitoringStations.length,
+      holes: boreholeRows.length, coal: thicknessRows.length,
+    },
+    mine: mineBoundary, faces: workfaceBoundaries, areas: waterloggedBoundaries,
+    stations: monitoringStations, focus: primaryMonitoringStations,
+    coal: thicknessRows.map(row => row.fields),
+    holes: boreholeRows.flatMap(row => {
+      const coordinates = readDisplayCoordinates(row)
+      return coordinates ? [{ name: row.fields.编号, xy: coordinates }] : []
+    }),
+  }
+}
+
+export function readWaterloggedBoundaries(rows: CsvRow[]) {
+  if (!rows.length) throw new Error('积水区边界无记录')
+  // 研判保留原始编号，按登记顺序处理同距区域。
+  const rowsByAreaId = new Map<string, CsvRow[]>()
+  for (const row of rows) {
+    const areaId = row.fields.积水区编号
+    const areaRows = rowsByAreaId.get(areaId)
+    if (areaRows) areaRows.push(row)
+    else rowsByAreaId.set(areaId, [row])
+  }
+  return [...rowsByAreaId].map(([areaId, areaRows]) => ({ areaId, polygon: parseWaterloggedBoundary(areaId, areaRows) }))
+}
+
+function parseWaterloggedBoundary(areaId: string, rows: CsvRow[]) {
+  if (!areaId) throw new Error('积水区编号缺失')
+  return rows[0].fields.边界坐标 === undefined ? parseBoundary(rows, '顶点序号') : parseWaterloggedRing(areaId, rows)
+}
+
+export function spatialIssue(error: unknown, signal: AbortSignal) {
+  signal.throwIfAborted()
+  return error instanceof Error && error.constructor === Error ? error.message : '静态资料处理失败'
+}
+
+export async function loadAssessmentSpatialData(mineContext: MineDataContext, workface: string) {
+  const { mine, signal, readCsv } = mineContext
+  const sources: StaticResult['sources'] = []
+  async function csv(file: unknown, label: string, columns: string[]) {
+    return readCsv(file, label, columns, sources)
+  }
+  const read = async <T>(load: () => Promise<T>): Promise<SpatialValue<T>> => {
+    try {
+      return { value: await load() }
+    } catch (error) {
+      return { reason: spatialIssue(error, signal) }
+    }
+  }
+  const boundaries = await read(async () => {
+    const mineBoundary = parseBoundary(await csv(mine.mineBoundaryFile, '井田边界', ['点号', 'X', 'Y']), '点号')
+    const rows = await csv(mine.workfaceBoundaryFile, '工作面边界', ['工作面编号', '顶点序号', 'X', 'Y'])
+    const target = groupBoundaryRows(rows, '工作面编号').get(workface)
+    if (!target) throw new Error('缺少目标工作面边界')
+    const faceBoundary = parseBoundary(target, '顶点序号')
+    if (!isPolygonContained(faceBoundary, mineBoundary)) throw new Error('目标工作面边界超出井田')
+    return { mineBoundary, faceBoundary }
+  })
+  return { boundaries, sources, csv, read }
+}
+
+export type AssessmentSpatialData = Awaited<ReturnType<typeof loadAssessmentSpatialData>>
+
+// CSV 与坐标规范化
+
+export function parseCsvRows(csvText: string, file: string, requiredColumns: string[]): CsvRow[] {
+  const content = csvText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+  const token = /(?:"((?:[^"]|"")*)"|([^",\n]*))([,\n]|$)/y
+  const records: { line: number; values: string[] }[] = []
+  let line = 1
+  let recordStartLine = 1
+  let values: string[] = []
+  while (token.lastIndex < content.length) {
+    const match = token.exec(content)
+    if (!match) throw new Error(`${file} 第${line}行 CSV 引号或分隔符无效`)
+    const [, quoted, rawField, delimiter] = match
+    values.push((quoted !== undefined ? quoted.replaceAll('""', '"') : rawField).trim())
+    line += match[0].split('\n').length - 1
+    if (delimiter !== ',') {
+      if (values.length > 1 || values[0]) records.push({ line: recordStartLine, values })
+      values = []
+      recordStartLine = line
+    }
+  }
+  if (values.length) records.push({ line: recordStartLine, values: [...values, ''] })
+  const headers = records.shift()?.values
+  if (!headers || headers.some(value => !value) || new Set(headers).size !== headers.length ||
+    !requiredColumns.every(field => headers.includes(field))) {
+    throw new Error(`${file} 表头无效，需要 ${requiredColumns.join('、')}`)
+  }
+  return records.map(({ line, values }) => {
+    if (values.length !== headers.length) throw new Error(`${file} 第${line}行字段数量与表头不一致`)
+    return { line, fields: Object.fromEntries(headers.map((field, index) => [field, values[index]])) }
+  })
+}
+
+export function parseCsvNumber(row: CsvRow, field: string): number {
+  const value = row.fields[field]
+  const parsedNumber = Number(value)
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) || !Number.isFinite(parsedNumber)) {
+    throw new Error(`第${row.line}行 ${field} 缺失或不是有效数值`)
+  }
+  return parsedNumber
+}
+
+export function parseCoordinates(row: CsvRow, eastColumn: string, northColumn: string): XY {
+  return [parseCsvNumber(row, eastColumn), parseCsvNumber(row, northColumn)]
+}
+
+export function parseBoundary(rows: CsvRow[], sequenceColumn: string): XY[] {
+  const vertices = rows.map(row => ({ seq: parseCsvNumber(row, sequenceColumn), point: parseCoordinates(row, 'X', 'Y') }))
+    .sort((a, b) => a.seq - b.seq)
+  if (vertices.some(({ seq }, index) => !Number.isSafeInteger(seq) || seq < 1 || seq === vertices[index - 1]?.seq)) {
+    throw new Error('边界顶点序号重复或无效')
+  }
+  return validateBoundary(vertices.map(({ point }) => point))
+}
+
+export function parseWaterloggedRing(id: string, rows: CsvRow[]): XY[] {
+  if (rows.length !== 1) throw new Error('积水区 ' + id + ' 重复登记')
+  const rings: unknown = JSON.parse(rows[0].fields.边界坐标)
+  if (!Array.isArray(rings) || rings.length !== 1 || !Array.isArray(rings[0]) ||
+      !rings[0].every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) {
+    throw new Error('积水区 ' + id + ' 边界坐标必须为单个平面坐标环')
+  }
+  return validateBoundary(rings[0] as XY[])
+}
+
+function validateBoundary(points: XY[]): XY[] {
+  // 允许文件显式闭合，其他重复顶点、自交和零面积边界均拒绝。
+  if (points.length > 1 && points[0].every((value, i) => value === points.at(-1)![i])) points.pop()
+  if (!isValidPolygon(points)) throw new Error('边界顶点重复、边界自交或面积无效')
+  return points
+}
+
+export function validateUniqueValues<T>(values: T[], name: string) {
+  if (new Set(values).size !== values.length) throw new Error(`${name}存在重复`)
+}
+
+// 边界合法性和包含关系供资料浏览及研判共用。
+export function calculatePolygonAreaM2(points: XY[]): number {
+  const origin = points[0]
+  return Math.abs(points.reduce((sum, point, i) => sum + cross(origin, point, points[(i + 1) % points.length]), 0)) / 2
+}
+
+export const cross = (a: XY, b: XY, c: XY) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+const isWithinSegmentBounds = (a: XY, b: XY, p: XY) =>
+  Math.min(a[0], b[0]) - 1e-7 <= p[0] &&
+  p[0] <= Math.max(a[0], b[0]) + 1e-7 &&
+  Math.min(a[1], b[1]) - 1e-7 <= p[1] &&
+  p[1] <= Math.max(a[1], b[1]) + 1e-7
+export function segmentsIntersect(a: XY, b: XY, c: XY, d: XY): boolean {
+  const ab1 = cross(a, b, c)
+  const ab2 = cross(a, b, d)
+  const cd1 = cross(c, d, a)
+  const cd2 = cross(c, d, b)
+  if (
+    ((ab1 > 1e-7 && ab2 < -1e-7) || (ab1 < -1e-7 && ab2 > 1e-7)) &&
+    ((cd1 > 1e-7 && cd2 < -1e-7) || (cd1 < -1e-7 && cd2 > 1e-7))
+  ) {
+    return true
+  }
+  return (
+    (Math.abs(ab1) <= 1e-7 && isWithinSegmentBounds(a, b, c)) ||
+    (Math.abs(ab2) <= 1e-7 && isWithinSegmentBounds(a, b, d)) ||
+    (Math.abs(cd1) <= 1e-7 && isWithinSegmentBounds(c, d, a)) ||
+    (Math.abs(cd2) <= 1e-7 && isWithinSegmentBounds(c, d, b))
+  )
+}
+function isValidPolygon(points: XY[]): boolean {
+  if (
+    points.length < 3 ||
+    points.some(p => !Number.isFinite(p[0]) || !Number.isFinite(p[1])) ||
+    calculatePolygonAreaM2(points) <= 1e-6
+  ) {
+    return false
+  }
+  if (new Set(points.map(p => p.join(','))).size !== points.length) {
+    return false
+  }
+  for (let i = 0; i < points.length; i++) {
+    for (let j = i + 1; j < points.length; j++) {
+      if (j === i + 1 || (i === 0 && j === points.length - 1)) {
+        continue
+      }
+      if (
+        segmentsIntersect(
+          points[i],
+          points[(i + 1) % points.length],
+          points[j],
+          points[(j + 1) % points.length],
+        )
+      ) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+export function isInsidePolygon(x: number, y: number, polygon: XY[]): boolean {
+  let found = false
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const [xi, yi] = polygon[i]
+    const [xj, yj] = polygon[j]
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) {
+      found = !found
+    }
+  }
+  return found
+}
+
+export function isPointInPolygonOrOnBoundary(point: XY, polygon: XY[]): boolean {
+  return isInsidePolygon(...point, polygon) || polygon.some((a, i) => {
+    const b = polygon[(i + 1) % polygon.length]
+    return Math.abs(cross(a, b, point)) <= 1e-7 && isWithinSegmentBounds(a, b, point)
+  })
+}
+
+export function isPolygonContained(inner: XY[], outer: XY[]): boolean {
+  return inner.every((a, i) => {
+    const b = inner[(i + 1) % inner.length]
+    return isPointInPolygonOrOnBoundary(a, outer) && isPointInPolygonOrOnBoundary([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], outer) &&
+      !outer.some((c, j) => {
+        const d = outer[(j + 1) % outer.length]
+        return cross(a, b, c) * cross(a, b, d) < 0 && cross(c, d, a) * cross(c, d, b) < 0
+      })
+  })
+}

@@ -6,8 +6,8 @@ import { resolve } from 'node:path'
 import { roofWaterWarningTool as tool } from '../src/tools/analyze-roof-water-warning.ts'
 import { createRoofMapsStore } from '../src/host.ts'
 import { visibleViews } from '../src/client.ts'
-import { STATIC_CSV_SOURCE_DIR } from '../src/services/roof-water-warning/config.ts'
-import type { RoofWarningArgs, RoofWarningResult } from '../src/services/roof-water-warning/index.ts'
+import { STATIC_CSV_SOURCE_DIR } from '../src/contracts.ts'
+import type { RoofWarningArgs, RoofWarningResult } from '../src/contracts.ts'
 
 const workface = 'I040206'
 const source = 'mcp__control-platform__geology'
@@ -188,6 +188,8 @@ test('无原始资料时无法评估，默认按启动时刻执行完整评估',
   assert.ok(instant <= end && instant > start - 1000)
   assert.equal(result.status,'无法评估')
   assert.equal(result.scope,'full')
+  assert.equal(result.comprehensive?.method, 'unavailable')
+  assert.match(result.answer, /综合等级无法确定/)
   assert.match(result.answer,/动态指标均无法评估/)
 })
 
@@ -326,6 +328,7 @@ test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急�
   assert.match(result.answer,/C6 导水通道/)
   assert.match(result.answer,/S1 = 0\.067×C1 \+ 0\.144×C3 \+ 0\.067×C4 \+ 0\.144×C5/)
   assert.doesNotMatch(result.answer,/C2|水压/)
+  assert.doesNotMatch(await readFile(resolve('mines.yaml'), 'utf8'), /C2|水压|waterPressure/)
   assert.match(result.answer,/涌水量增幅/)
   assert.equal(result.distance?.value?.distanceM,0)
   includeRain = true

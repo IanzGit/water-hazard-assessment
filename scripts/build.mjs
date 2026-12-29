@@ -2,8 +2,8 @@ import { build } from 'esbuild'
 import { copyFile, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEPLOYED_MINE_CATALOG_FILE, MINE_CATALOG_FILE, DEPLOYED_STATIC_CSV_DIR, STATIC_CSV_SOURCE_DIR } from '../src/services/roof-water-warning/config.ts'
-import { listCatalogCsvFiles, parseMineCatalog, resolveCatalogCsvPath } from '../src/services/roof-water-warning/mine-catalog.ts'
+import { DEPLOYED_MINE_CONFIG_FILE, MINE_CONFIG_FILE, DEPLOYED_STATIC_CSV_DIR, STATIC_CSV_SOURCE_DIR } from '../src/contracts.ts'
+import { listConfiguredCsvFiles, parseMineConfig, resolveStaticCsvPath } from '../src/services/roof-water-warning/mine-data.ts'
 
 // 插件内 data/ 是默认维护源，构建复制到 dist，部署包沿用现有插件打包机制。
 export async function stageStaticData(root, source, catalogFile) {
@@ -12,9 +12,9 @@ export async function stageStaticData(root, source, catalogFile) {
     if (error.code !== 'ENOENT' || source !== undefined) throw error
     return false
   })
-  const catalogText = await readFile(catalogFile ?? join(root, MINE_CATALOG_FILE), 'utf8')
-  const files = listCatalogCsvFiles(parseMineCatalog(catalogText))
-  const deployedCatalog = join(root, DEPLOYED_MINE_CATALOG_FILE)
+  const catalogText = await readFile(catalogFile ?? join(root, MINE_CONFIG_FILE), 'utf8')
+  const files = listConfiguredCsvFiles(parseMineConfig(catalogText))
+  const deployedCatalog = join(root, DEPLOYED_MINE_CONFIG_FILE)
   const target = resolve(await realpath(root), DEPLOYED_STATIC_CSV_DIR)
   await mkdir(target, { recursive: true })
   if (relative(target, await realpath(target))) {
@@ -30,7 +30,7 @@ export async function stageStaticData(root, source, catalogFile) {
   }
   const dataFiles = new Map()
   for (const file of files) {
-    const path = available ? await resolveCatalogCsvPath(directory, file).catch(error => {
+    const path = available ? await resolveStaticCsvPath(directory, file).catch(error => {
       if (error.code !== 'ENOENT') throw error
       console.warn('[water-hazard-assessment] 未找到静态 CSV：' + file)
     }) : undefined

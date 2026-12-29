@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { loadMineCatalog } from '../src/services/roof-water-warning/mine-catalog.ts'
+import { loadMineConfig } from '../src/services/roof-water-warning/mine-data.ts'
 import {
   analyzeDynamicWarnings, DAY_MS as day, HOUR_MS as hour, formatPlatformCalendarTime as stamp,
   parseMonitoringRows, resolveAssessmentTime, waterLevelGrade, type MonitoringApiRow, type ReadMonitoringRows,
@@ -9,8 +9,8 @@ import {
 const time = Date.UTC(2025, 5, 15, 14, 35)
 const signal = new AbortController().signal
 const nearest = { value: { id: 'Z6', distanceM: 15 } }
-const current = await loadMineCatalog('mines.yaml')
-type Row = MonitoringApiRow
+const current = await loadMineConfig('mines.yaml')
+type StaticDataRow = MonitoringApiRow
 const point = (PointId: number, ValueTypeId: number, Unit: string) => ({
   PointId, Name: '平台新名称', Code: String(PointId), UnitId: 10001, SubSysId: 1025, ValueTypeId, Unit, IsSum: 1,
 })
@@ -22,8 +22,8 @@ const mine = {
   drainage: binding(3), boreholes: { Z6: binding(4), Z7: binding(5) },
 }
 const reading = (PointId: number, t: number, Value: number) => ({ PointId, ValueTime: stamp(t), ValueValid: 1, Value })
-const rowsOf = (n: number, fn: (i: number) => Row) => Array.from({ length: n }, (_, i) => fn(i))
-const history = (rows: Row[], definitions: Row[] = catalog, realtime: Row[] = []): ReadMonitoringRows => async ({ action, params }) => {
+const rowsOf = (n: number, fn: (i: number) => StaticDataRow) => Array.from({ length: n }, (_, i) => fn(i))
+const history = (rows: StaticDataRow[], definitions: StaticDataRow[] = catalog, realtime: StaticDataRow[] = []): ReadMonitoringRows => async ({ action, params }) => {
   if (action === 'water-point-definitions') return definitions
   if (action === 'water-point-realtime') {
     assert.equal(params.pointIds,'1')
@@ -35,7 +35,7 @@ const history = (rows: Row[], definitions: Row[] = catalog, realtime: Row[] = []
     return String(r.PointId) === params.pointIds && date >= String(params.startTime) && date < String(params.endTime)
   })
 }
-const run = (rows: Row[], settings = mine, t = time) => analyzeDynamicWarnings(history(rows), settings, nearest, t, signal)
+const run = (rows: StaticDataRow[], settings = mine, t = time) => analyzeDynamicWarnings(history(rows), settings, nearest, t, signal)
 
 test('北京时间今天和默认时刻取启动秒，过去日期取日末，拒绝未来与非法日期', () => {
   const now = time - 8 * hour + 982

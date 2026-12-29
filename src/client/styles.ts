@@ -1,5 +1,22 @@
 // 仅作用于本插件的主区和导出文档。
 export const styles = /* css */ `
+.wh.workspace {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.wh .workspaceHome,
+.wh .resultPage {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.wh .workspaceHome { overflow: auto; }
+.wh .workspaceHome .panel { min-height: 0; overflow: auto; }
+.wh .resultGrid, .wh .reportScroll { min-height: 0; overflow: auto; }
+.wh .workspaceHome header, .wh .resultPage header { flex: none; }
+.wh .reportScroll { flex: 1; }
 .wh {
   --blue: #1269b8;
   --ink: #19334b;
@@ -155,6 +172,7 @@ export const styles = /* css */ `
   min-width: 0;
   box-shadow: 0 2px 5px #17375204;
 }
+/* 首页与井田地图 */
 .wh .layout {
   display: grid;
   grid-template-columns: minmax(226px, 23%) minmax(320px, 1fr) minmax(
@@ -162,7 +180,9 @@ export const styles = /* css */ `
       23%
     );
   gap: 14px;
-  min-height: clamp(540px, 73vh, 900px);
+  flex: 1;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
 }
 .wh .static,
 .wh .monitor,
@@ -251,7 +271,7 @@ export const styles = /* css */ `
 .wh .viewport {
   position: relative;
   flex: 1;
-  min-height: 370px;
+  min-height: 0;
   overflow: hidden;
   background-color: #f5fafb;
   background-image:
@@ -350,6 +370,7 @@ export const styles = /* css */ `
   background: #046d6c;
   border-radius: 50%;
 }
+/* 资料和测点详情弹窗 */
 .wh dialog {
   width: min(660px, 98vw);
   height: 100dvh;
@@ -423,6 +444,7 @@ export const styles = /* css */ `
   background: #e4f2ff;
   color: #125d91;
 }
+/* 研判概览 */
 .wh .overview {
   margin: 16px 0;
 }
@@ -451,7 +473,7 @@ export const styles = /* css */ `
 }
 .wh .resultGrid {
   display: grid;
-  grid-template-columns: 1.1fr 1fr;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
   gap: 14px;
 }
 .wh figure {
@@ -475,6 +497,7 @@ export const styles = /* css */ `
   cursor: pointer;
   font-weight: 600;
 }
+/* 在线报告正文独立滚动 */
 .wh article {
   max-width: 900px;
   margin: auto;
@@ -495,14 +518,17 @@ export const styles = /* css */ `
 }
 @container (max-width:900px) {
   .wh .layout {
-    grid-template-columns: 1fr 1fr;
+    flex: none;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: auto;
   }
+  .wh .viewport { aspect-ratio: 1.45; flex: none; }
   .wh .map {
     grid-column: 1/-1;
     grid-row: 1;
   }
   .wh .resultGrid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .wh .summary {
     grid-template-columns: 1fr 1fr;
@@ -513,7 +539,7 @@ export const styles = /* css */ `
 }
 @container (max-width:540px) {
   .wh .layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .wh h2 {
     font-size: 18px;
@@ -521,9 +547,6 @@ export const styles = /* css */ `
   .wh .actions select {
     min-width: 110px;
     flex: 1;
-  }
-  .wh .viewport {
-    min-height: 330px;
   }
   .wh .summary b {
     font-size: 14px;
@@ -545,5 +568,24 @@ export const styles = /* css */ `
   .wh {
     padding: 10px;
   }
+}
+`
+
+// 独立 HTML 文档和 A4 打印。
+export const REPORT_PRINT_STYLES = /* css */ `
+body{margin:0}
+@page{size:A4;margin:15mm}
+ @media print{.wh{padding:0!important;background:white!important;print-color-adjust:exact;overflow:visible;height:auto}
+.wh article{padding:0!important;max-width:none;line-height:1.6;border:0;box-shadow:none}
+.wh article p{margin:6px 0}
+.wh article details{padding:8px 0}
+.wh article h3{margin:16px 0 6px}
+.wh figure,.wh tr{break-inside:avoid}
+.wh article figure{max-width:460px;padding:4px 0}
+.wh article table{table-layout:fixed}
+.wh article td,.wh article th{padding:6px 3px;white-space:normal}
+.wh h3{break-after:avoid}
+.wh thead{display:table-header-group}
+.wh .scroll{overflow:visible}
 }
 `

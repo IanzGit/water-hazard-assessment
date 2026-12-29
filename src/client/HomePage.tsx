@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Icon, MineMap, Rows, Trend } from './components.tsx'
-import { resource } from './api.ts'
-import type { Catalog, Job, Layer, MonitorData, Reading, Row, Station } from '../services/workspace/contracts.ts'
+import { Icon, MineMap } from './visuals.tsx'
+import { fetchWorkspaceResource } from './workspace-api.ts'
+import type { MineOverview, WorkspaceTaskRequest, StaticDataTable, MonitoringSnapshot, MonitoringReading, StaticDataRow, MonitoringStation } from '../contracts.ts'
 
-const labels = {
+const STATIC_DATA_LABELS = {
   coal: '回采进尺与煤厚',
   mine: '井田边界',
   faces: '工作面边界',
@@ -11,45 +11,49 @@ const labels = {
   areas: '积水区',
   stations: '水文测点坐标',
 }
-const toBJ = (ms: number) => new Date(ms + 28800000).toISOString().slice(0, 19)
-type Drawer = { table: Layer } | { points: Station[] } | { point: Station }
-type Actions = { busy: string; run: (job: Job) => void }
-function StaticDetail({ table, session, c }: { table: Layer; session: string; c: Catalog }) {
-  const [data, set] = useState<Row[]>(),
-    [error, fail] = useState('')
+const BEIJING_OFFSET_MS = 8 * 3_600_000
+const DAY_MS = 24 * 3_600_000
+const formatBeijingInputTime = (epochMs: number) => new Date(epochMs + BEIJING_OFFSET_MS).toISOString().slice(0, 19)
+type Drawer = { table: StaticDataTable } | { points: MonitoringStation[] } | { point: MonitoringStation }
+type Actions = { busy: string; run: (job: WorkspaceTaskRequest) => void }
+function StaticDetail({ table, session, mineOverview }: { table: StaticDataTable; session: string; mineOverview: MineOverview }) {
+  const [tableRows, setTableRows] = useState<StaticDataRow[]>(),
+    [tableError, setTableError] = useState('')
   useEffect(() => {
-    const ctrl = new AbortController()
-    resource<{ rows: Row[] }>(session, 'static', ctrl.signal, { table, workface: c.current })
-      .then((v) => set(v.rows))
+    const abortController = new AbortController()
+    setTableRows(undefined)
+    setTableError('')
+    fetchWorkspaceResource<{ rows: StaticDataRow[] }>(session, 'static', abortController.signal, { table, workface: mineOverview.current })
+      .then(({ rows }) => { if (!abortController.signal.aborted) setTableRows(rows) })
       .catch((e) => {
-        if (!ctrl.signal.aborted) fail(e.message)
+        if (!abortController.signal.aborted) setTableError(e.message)
       })
-    return () => ctrl.abort()
-  }, [table, session, c.current])
-  return data ? <Rows rows={data} /> : <p>{error || '正在读取资料…'}</p>
+    return () => abortController.abort()
+  }, [table, session, mineOverview.current])
+  return tableRows ? <StaticDataRows rows={tableRows} /> : <p>{tableError || '正在读取资料…'}</p>
 }
 
-function History({ point, data, run, busy }: { point: Station; data?: MonitorData } & Actions) {
-  const [days, period] = useState(1),
-    [hourly, setHourly] = useState(false)
-  const [start, setStart] = useState(() => toBJ(Date.now() - 86400000).slice(0, 16)),
-    [end, setEnd] = useState(() => toBJ(Date.now()).slice(0, 16))
-  const job = data?.job.mode === 'history' && data.job.code === point.code ? data.job : null
-  const valid =
-    days ||
+function StationHistory({ point, historySnapshot, run, busy }: { point: MonitoringStation; historySnapshot?: MonitoringSnapshot } & Actions) {
+  const [presetDays, setPresetDays] = useState(1),
+    [isHourly, setHourly] = useState(false)
+  const [start, setStart] = useState(() => formatBeijingInputTime(Date.now() - DAY_MS).slice(0, 16)),
+    [end, setEnd] = useState(() => formatBeijingInputTime(Date.now()).slice(0, 16))
+  const loadedQuery = historySnapshot?.job.mode === 'history' && historySnapshot.job.code === point.code ? historySnapshot.job : null
+  const canQueryHistory =
+    presetDays ||
     (start &&
       end &&
       start < end &&
-      end <= toBJ(Date.now()).slice(0, 16) &&
-      Date.parse(end + 'Z') - Date.parse(start + 'Z') <= 366 * 86400000)
-  function query() {
+      end <= formatBeijingInputTime(Date.now()).slice(0, 16) &&
+      Date.parse(end + 'Z') - Date.parse(start + 'Z') <= 366 * DAY_MS)
+  function requestMonitoringHistory() {
     const now = Date.now()
     run({
       mode: 'history',
       code: point.code,
-      interval: hourly ? 'hourly' : 'raw',
-      start: (days ? toBJ(now - days * 86400000) : start + ':00').replace('T', ' '),
-      end: (days ? toBJ(now) : end + ':00').replace('T', ' '),
+      interval: isHourly ? 'hourly' : 'raw',
+      start: (presetDays ? formatBeijingInputTime(now - presetDays * DAY_MS) : start + ':00').replace('T', ' '),
+      end: (presetDays ? formatBeijingInputTime(now) : end + ':00').replace('T', ' '),
     })
   }
   return (
@@ -59,12 +63,12 @@ function History({ point, data, run, busy }: { point: Station; data?: MonitorDat
       </p>
       <div className="row options">
         {[1, 7, 30, 0].map((n) => (
-          <button key={n} aria-pressed={days === n} onClick={() => period(n)}>
+          <button key={n} aria-pressed={presetDays === n} onClick={() => setPresetDays(n)}>
             {n === 1 ? '近24小时' : n ? '近' + n + '天' : '自定义'}
           </button>
         ))}
       </div>
-      {!days && (
+      {!presetDays && (
         <div className="row options">
           <input
             type="datetime-local"
@@ -84,36 +88,36 @@ function History({ point, data, run, busy }: { point: Station; data?: MonitorDat
       <div className="row options">
         <select
           aria-label="采样类型"
-          value={hourly ? 'hourly' : 'raw'}
+          value={isHourly ? 'hourly' : 'raw'}
           onChange={(e) => setHourly(e.target.value === 'hourly')}
         >
           <option value="raw">原始采样</option>
           <option value="hourly">小时均值</option>
         </select>
-        <button className="primary" disabled={!!busy || !valid} onClick={query}>
+        <button className="primary" disabled={!!busy || !canQueryHistory} onClick={requestMonitoringHistory}>
           查询历史
         </button>
         <small>通过当前会话执行 · 北京时间</small>
       </div>
-      {!valid && <p>请选择不超过 366 天的有效时段，结束时间不能晚于当前时间。</p>}
-      {job && data ? (
+      {!canQueryHistory && <p>请选择不超过 366 天的有效时段，结束时间不能晚于当前时间。</p>}
+      {loadedQuery && historySnapshot ? (
         <>
           <h3>
-            {job.interval === 'raw' ? '原始记录' : '小时均值'} · {data.unit}
+            {loadedQuery.interval === 'raw' ? '原始记录' : '小时均值'} · {historySnapshot.unit}
           </h3>
           <p>
-            {job.start} 至 {job.end}（不含结束时刻）
+            {loadedQuery.start} 至 {loadedQuery.end}（不含结束时刻）
           </p>
-          <Trend
-            samples={data.readings.map((r) => ({
+          <MonitoringTrend
+            samples={historySnapshot.readings.map((r) => ({
               t: Date.parse(r.time.replace(' ', 'T') + '+08:00'),
               v: r.status === '有效' ? r.value : null,
             }))}
-            unit={data.unit ?? ''}
+            unit={historySnapshot.unit ?? ''}
           />
-          <Rows
-            key={job.start + job.end + job.interval}
-            rows={data.readings.map((r) => ({
+          <StaticDataRows
+            key={loadedQuery.start + loadedQuery.end + loadedQuery.interval}
+            rows={historySnapshot.readings.map((r) => ({
               时间: r.time,
               读数: String(r.value ?? '—'),
               单位: r.unit,
@@ -133,9 +137,9 @@ function StationList({
   values,
   open,
 }: {
-  points: Station[]
-  values: Map<string, Reading>
-  open: (p: Station) => void
+  points: MonitoringStation[]
+  values: Map<string, MonitoringReading>
+  open: (p: MonitoringStation) => void
 }) {
   const [kind, filter] = useState('')
   return (
@@ -172,35 +176,37 @@ function StationList({
 
 type Props = Actions & {
   session: string
-  c: Catalog
+  mineOverview: MineOverview
   select: (id: string) => void
-  current?: MonitorData
-  history?: MonitorData
+  current?: MonitoringSnapshot
+  history?: MonitoringSnapshot
   error: string
   last?: () => void
 }
-export function HomePage({ c, session, select, busy, run, current, history, error, last }: Props) {
+export function HomePage({ mineOverview, session, select, busy, run, current, history, error, last }: Props) {
   const [panel, open] = useState<Drawer>()
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     if (panel && !dialog.current?.open) dialog.current?.showModal()
   }, [panel])
   const values = new Map(current?.readings.map((r) => [r.code, r]))
-  const faceOK = c.registered.includes(c.current) && !c.unverified.includes(c.current)
-  const samples = c.coal
+  const { current: selectedWorkfaceCode, registered: registeredWorkfaceCodes,
+    unverified: workfacesWithInvalidBoundaries, focus: primaryMonitoringStations } = mineOverview
+  const canAssessSelectedWorkface = registeredWorkfaceCodes.includes(selectedWorkfaceCode) &&
+    !workfacesWithInvalidBoundaries.includes(selectedWorkfaceCode) && Boolean(mineOverview.faces[selectedWorkfaceCode])
+  const samples = mineOverview.coal
     .map((r) => ({
       t: Number(r['回采进尺(m)'] || r.位置横坐标Y),
       v: r['煤厚/采高(m)'] ? Number(r['煤厚/采高(m)']) : null,
     }))
     .filter((p) => Number.isFinite(p.t))
     .sort((a, b) => a.t - b.t)
-  const info = busy || error
+  const taskNotice = busy || error
   return (
     <>
       <header>
         <div>
-          <h2>水害研判</h2>
-          <small>{c.name}　/　工作面顶板水害</small>
+          <h2>{mineOverview.name}水害研判</h2>
         </div>
         <div className="row actions">
           {last && (
@@ -211,41 +217,40 @@ export function HomePage({ c, session, select, busy, run, current, history, erro
           <select
             aria-label="选择工作面"
             disabled={!!busy}
-            value={c.current}
+            value={selectedWorkfaceCode}
             onChange={(e) => select(e.target.value)}
           >
-            {[...new Set([...c.registered, ...Object.keys(c.faces)])].map((id) => (
+            {[...new Set([...registeredWorkfaceCodes, ...Object.keys(mineOverview.faces)])].map((id) => (
               <option key={id} value={id}>
                 {id}
-                {c.unverified.includes(id) ? '（边界待核实）' : c.registered.includes(id) ? '' : '（仅边界）'}
+                {workfacesWithInvalidBoundaries.includes(id) ? '（边界待核实）' : registeredWorkfaceCodes.includes(id) ? '' : '（仅边界）'}
               </option>
             ))}
           </select>
           <button
             className="primary"
-            disabled={!faceOK || !!busy}
-            onClick={() => run({ mode: 'assessment', workface: c.current })}
+            disabled={!canAssessSelectedWorkface || !!busy}
+            onClick={() => run({ mode: 'assessment', workface: selectedWorkfaceCode })}
           >
             开始研判 <Icon name="arrow" />
           </button>
         </div>
       </header>
       <div className="hint">
-        {c.unverified.includes(c.current)
-          ? '边界未通过校验，仅显示原始折线。'
-          : !faceOK
+        {workfacesWithInvalidBoundaries.includes(selectedWorkfaceCode)
+          ? mineOverview.faces[selectedWorkfaceCode] ? '边界未通过校验，仅显示原始折线。' : '缺少有效工作面边界，无法开始研判。'
+          : !canAssessSelectedWorkface
             ? '仅有边界资料，暂未登记研判参数。'
-            : c.aquifer
-              ? '保护对象 · ' + c.aquifer
+            : mineOverview.aquifer
+              ? '保护对象 · ' + mineOverview.aquifer
               : ''}
-        <span>刷新、查询和研判将在当前会话中执行</span>
       </div>
-      {info && (
+      {taskNotice && (
         <div role="status" className={busy ? 'notice' : 'err'}>
-          {info}
+          {taskNotice}
         </div>
       )}
-      {!!c.warnings.length && <div className="err">{c.warnings.join('，')}</div>}
+      {!!mineOverview.warnings.length && <div className="err">{mineOverview.warnings.join('，')}</div>}
       <div className="layout">
         <section className="panel static">
           <h3>
@@ -253,22 +258,22 @@ export function HomePage({ c, session, select, busy, run, current, history, erro
             静态资料
           </h3>
           <button className="coal" onClick={() => open({ table: 'coal' })}>
-            <strong>{c.current} · 煤厚</strong>
+            <strong>{selectedWorkfaceCode} · 煤厚</strong>
             <small>{samples.length} 个样点　查看明细 ›</small>
-            <Trend samples={samples} unit="m" mini />
+            <MonitoringTrend samples={samples} unit="m" mini />
           </button>
           {(['mine', 'faces', 'holes', 'areas', 'stations'] as const).map((t, i) => (
             <button key={t} className="item" onClick={() => open({ table: t })}>
-              <span>{labels[t]}</span>
+              <span>{STATIC_DATA_LABELS[t]}</span>
               <small>
-                {c.counts[t]} {['点', '面', '孔', '处', '条'][i]}
+                {mineOverview.counts[t]} {['点', '面', '孔', '处', '条'][i]}
               </small>
               <Icon name="next" size={14} />
             </button>
           ))}
         </section>
         <MineMap
-          catalog={c}
+          catalog={mineOverview}
           select={(id) => {
             if (!busy) select(id)
           }}
@@ -286,27 +291,28 @@ export function HomePage({ c, session, select, busy, run, current, history, erro
             </button>
           </div>
           <small>{current ? '查询于 ' + current.fetchedAt : '尚未获取 · 点击刷新读取当前值'}</small>
-          {c.focus.map((f, i) => {
-            const p = c.stations.find((p) => p.code === f.code)!,
-              r = values.get(f.code)
+          {primaryMonitoringStations.map((primaryStation, stationIndex) => {
+            const station = mineOverview.stations.find(candidate => candidate.code === primaryStation.code)
+            if (!station) return null
+            const reading = values.get(station.code)
             return (
-              <button className="sensor" key={p.code} onClick={() => open({ point: p })}>
+              <button className="sensor" key={station.code} onClick={() => open({ point: station })}>
                 <span className="symbol">
-                  <Icon name={(['rain', 'waves', 'water', 'gauge'] as const)[i] ?? 'gauge'} size={20} />
+                  <Icon name={(['rain', 'waves', 'water', 'gauge'] as const)[stationIndex] ?? 'gauge'} size={20} />
                 </span>
                 <span>
-                  {f.name}
+                  {primaryStation.name}
                   <strong>
-                    {r?.status === '有效' ? r.value : '—'} <em>{r?.unit}</em>
+                    {reading?.status === '有效' ? reading.value : '—'} <em>{reading?.unit}</em>
                   </strong>
-                  <small>{r?.status === '有效' ? r.time : r?.status || p.name}</small>
+                  <small>{reading?.status === '有效' ? reading.time : reading?.status || station.name}</small>
                 </span>
                 <Icon name="next" size={14} />
               </button>
             )
           })}
-          <button className="all" onClick={() => open({ points: c.stations })}>
-            全部测点（{c.stations.length}）<Icon name="arrow" />
+          <button className="all" onClick={() => open({ points: mineOverview.stations })}>
+            全部测点（{mineOverview.stations.length}）<Icon name="arrow" />
           </button>
         </section>
       </div>
@@ -322,27 +328,150 @@ export function HomePage({ c, session, select, busy, run, current, history, erro
           <div className="drawer">
             <div className="sectionTitle">
               <h3>
-                {'point' in panel ? panel.point.name : 'points' in panel ? '监测点台账' : labels[panel.table]}
+                {'point' in panel ? panel.point.name : 'points' in panel ? '监测点台账' : STATIC_DATA_LABELS[panel.table]}
               </h3>
               <button aria-label="关闭" onClick={() => dialog.current?.close()}>
                 ×
               </button>
             </div>
-            {info && (
+            {taskNotice && (
               <p role="status" className={busy ? 'notice' : 'err'}>
-                {info}
+                {taskNotice}
               </p>
             )}
             {'table' in panel ? (
-              <StaticDetail session={session} table={panel.table} c={c} />
+              <StaticDetail session={session} table={panel.table} mineOverview={mineOverview} />
             ) : 'points' in panel ? (
               <StationList points={panel.points} values={values} open={(point) => open({ point })} />
             ) : (
-              <History point={panel.point} data={history} run={run} busy={busy} />
+              <StationHistory point={panel.point} historySnapshot={history} run={run} busy={busy} />
             )}
           </div>
         )}
       </dialog>
     </>
+  )
+}
+
+// 首页资料表、分页及历史曲线
+
+function StaticDataRows({ rows }: { rows: StaticDataRow[] }) {
+  const [page, set] = useState(0)
+  const cols = Object.keys(rows[0] ?? {})
+  const start = page * 25
+  if (!rows.length) return <p className="muted">此范围暂无记录</p>
+  return (
+    <>
+      <div className="scroll">
+        <table>
+          <thead>
+            <tr>
+              {cols.map((mineOverview) => (
+                <th key={mineOverview}>{mineOverview}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.slice(start, start + 25).map((row, i) => (
+              <tr key={i}>
+                {cols.map((mineOverview) => (
+                  <td key={mineOverview}>{row[mineOverview] || '—'}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="row pages">
+        <span>共 {rows.length} 条</span>
+        {rows.length > 25 && (
+          <>
+            <button disabled={!page} onClick={() => set(page - 1)}>
+              上一页
+            </button>
+            <span>
+              {page + 1} / {Math.ceil(rows.length / 25)}
+            </span>
+            <button disabled={start + 25 >= rows.length} onClick={() => set(page + 1)}>
+              下一页
+            </button>
+          </>
+        )}
+      </div>
+    </>
+  )
+}
+type Sample = { t: number; v: number | null }
+function MonitoringTrend({ samples, unit, mini = false }: { samples: Sample[]; unit: string; mini?: boolean }) {
+  const valid = samples.filter((p) => p.v !== null && Number.isFinite(p.v))
+  if (!valid.length) return <p className="muted">暂无有效读数</p>
+  const min = valid.reduce((v, p) => Math.min(v, p.v!), Infinity),
+    max = valid.reduce((v, p) => Math.max(v, p.v!), -Infinity)
+  const left = samples[0].t,
+    right = samples.at(-1)!.t
+  const stamp = (t: number) => new Date(t + 28800000).toISOString().slice(5, 16).replace('T', ' ')
+  const x = (p: Sample) => (left === right ? 220 : 8 + ((p.t - left) * 424) / (right - left))
+  const y = (p: Sample) => (min === max ? 64 : 116 - ((p.v! - min) * 104) / (max - min))
+  // 每个像素区间保留极值，明细仍按原始记录显示。
+  const lines: string[] = []
+  let path = '',
+    dots: Sample[] = []
+  function finish() {
+    if (path) lines.push(path)
+    path = ''
+  }
+  for (let i = 0; i < samples.length; ) {
+    const p = samples[i++]
+    if (p.v === null) {
+      finish()
+      continue
+    }
+    let low = p,
+      high = p
+    while (i < samples.length && samples[i].v !== null && Math.floor(x(samples[i])) === Math.floor(x(p))) {
+      const q = samples[i++]
+      if (q.v! < low.v!) low = q
+      if (q.v! > high.v!) high = q
+    }
+    for (const q of low === high ? [low] : [low, high].sort((a, b) => a.t - b.t)) {
+      path += (path ? 'L' : 'M') + x(q) + ' ' + y(q)
+      if (samples.length < 50 || valid.length === 1) dots.push(q)
+    }
+  }
+  finish()
+  return (
+    <div className="trend">
+      <svg
+        viewBox="0 0 440 126"
+        preserveAspectRatio="none"
+        aria-label={'数据范围 ' + min + ' 至 ' + max + ' ' + unit}
+      >
+        {[12, 47, 81, 116].map((y) => (
+          <path key={y} d={'M8 ' + y + 'H432'} stroke="#e5edf4" strokeDasharray="4 4" />
+        ))}
+        {lines.map((d, i) => (
+          <path
+            key={i}
+            d={d}
+            fill="none"
+            stroke="#1874bf"
+            strokeWidth={mini ? 3.2 : 1.8}
+            vectorEffect="non-scaling-stroke"
+          />
+        ))}
+        {dots.map((q, i) => (
+          <circle key={i} cx={x(q)} cy={y(q)} r={mini ? 4 : 2.5} fill="#1874bf" />
+        ))}
+      </svg>
+      {!mini && (
+        <div className="times">
+          <span>{stamp(left)}</span>
+          <span>{stamp(right)}</span>
+        </div>
+      )}
+      <small>
+        {mini ? '煤厚范围' : '有效值范围'}　{+min.toFixed(6)} – {+max.toFixed(6)} {unit}
+      </small>
+    </div>
   )
 }

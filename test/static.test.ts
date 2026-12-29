@@ -4,30 +4,41 @@ import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'n
 import { tmpdir } from 'node:os'
 import { resolve, join } from 'node:path'
 import { stageStaticData } from '../scripts/build.mjs'
-import { STATIC_CSV_SOURCE_DIR } from '../src/services/roof-water-warning/config.ts'
+import { STATIC_CSV_SOURCE_DIR } from '../src/contracts.ts'
 import {
-  loadMineCatalog, findAssessmentTarget, parseMineCatalog, resolveCatalogCsvPath, listCatalogCsvFiles,
-} from '../src/services/roof-water-warning/mine-catalog.ts'
+  loadMineConfig, loadMineDataContext, loadAssessmentSpatialData, findAssessmentTarget, parseMineConfig, resolveStaticCsvPath, listConfiguredCsvFiles,
+} from '../src/services/roof-water-warning/mine-data.ts'
 import {
   analyzeStaticWaterHazard, buildClippedGridCells, buildRichnessModel, interpolateCoalThicknessM,
-  loadAssessmentSpatialData, measureWaterloggedDistance, pointToPolygonDistanceM, polygonDistanceM,
+  measureWaterloggedDistance, pointToPolygonDistanceM, polygonDistanceM,
   protectionMarginM, selectNearestBorehole, summarizeZone, zoneGrade,
 } from '../src/services/roof-water-warning/static-assessment.ts'
-import type { XY } from '../src/services/roof-water-warning/config.ts'
+import type { XY } from '../src/contracts.ts'
 
 const signal = new AbortController().signal
 const source = resolve(STATIC_CSV_SOURCE_DIR)
 const face = 'I040206'
-const mine = await loadMineCatalog('mines.yaml')
+const mine = await loadMineConfig('mines.yaml')
+async function loadSpatialData(mineConfig = mine, directory = source, assessmentSignal = signal) {
+  const context = await loadMineDataContext({
+    appId: 'test', pluginRoot: process.cwd(), mineCatalogFile: resolve('mines.yaml'), staticDataDir: directory,
+  }, assessmentSignal)
+  return loadAssessmentSpatialData({ ...context, mine: mineConfig }, face)
+}
+async function runStaticAssessment(directory = source, assessmentSignal = signal) {
+  const { indicatorsByKind, ...assessment } = await analyzeStaticWaterHazard(
+    mine, face, await loadSpatialData(mine, directory, assessmentSignal), assessmentSignal,
+  )
+  return { ...assessment, indicators: Object.values(indicatorsByKind) }
+}
 const close = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-5, String(actual))
 
 test('单矿部署只允许精确登记，禁止别名、跨矿和规范化后重名', () => {
   for (const id of ['10001', '红柳煤矿', 'hongliu', undefined]) assert.ok(findAssessmentTarget(mine, face, id).face)
   for (const id of ['红柳', 'other']) assert.ok(findAssessmentTarget(mine, face, id).error)
-  assert.ok(findAssessmentTarget(mine, face, undefined, ['other']).error)
   assert.ok(findAssessmentTarget(mine, 'I040207').error)
-  assert.throws(() => parseMineCatalog('mineId: m\nname: M\nworkfaces: { f1: {}, F1: {} }'))
-  assert.throws(() => parseMineCatalog('mineId: m\nmineId: n\nname: M\nworkfaces: { F: {} }'))
+  assert.throws(() => parseMineConfig('mineId: m\nname: M\nworkfaces: { f1: {}, F1: {} }'))
+  assert.throws(() => parseMineConfig('mineId: m\nmineId: n\nname: M\nworkfaces: { F: {} }'))
 })
 
 test('独立构建只交付当前登记文件，拒绝路径越界及目录链接越界', async t => {
@@ -38,12 +49,12 @@ test('独立构建只交付当前登记文件，拒绝路径越界及目录链�
   await writeFile(join(target, '旧矿.csv'), 'old')
   await writeFile(join(root, 'dist/mines.yaml'), 'mines: []')
   await stageStaticData(root, source, resolve('mines.yaml'))
-  assert.deepEqual(new Set(await readdir(target)), listCatalogCsvFiles(mine))
-  assert.equal((await loadMineCatalog(join(root, 'dist/mines.yaml'))).revision, mine.revision)
+  assert.deepEqual(new Set(await readdir(target)), listConfiguredCsvFiles(mine))
+  assert.equal((await loadMineConfig(join(root, 'dist/mines.yaml'))).revision, mine.revision)
   await assert.rejects(stageStaticData(root, target, resolve('mines.yaml')))
-  for (const f of ['../x.csv', 'x/../../x.csv', 'D:/x.csv', 'x.txt']) await assert.rejects(resolveCatalogCsvPath(target, f))
+  for (const f of ['../x.csv', 'x/../../x.csv', 'D:/x.csv', 'x.txt']) await assert.rejects(resolveStaticCsvPath(target, f))
   await symlink(source, join(target, 'outside'), 'junction')
-  await assert.rejects(resolveCatalogCsvPath(target, 'outside/' + mine.mineBoundaryFile), /超出/)
+  await assert.rejects(resolveStaticCsvPath(target, 'outside/' + mine.mineBoundaryFile), /超出/)
   await assert.rejects(stageStaticData(root, source, resolve('mines.yaml')), /链接/)
 })
 
@@ -78,7 +89,7 @@ test('边界裁剪后按有效面积对原始数值加权，保留零值和未�
 })
 
 test('红柳当前 CSV 复算，三项面积守恒，井田图与两张工作面图分别使用约定网格', async () => {
-  const { areaM2, indicators, mapData, sources } = await analyzeStaticWaterHazard(mine, face, source, signal)
+  const { areaM2, indicators, mapData, sources } = await runStaticAssessment()
   close(areaM2, 518644.84932352)
   assert.equal(sources.length, 4)
   assert.equal(mapData?.samples.length, 13)
@@ -100,7 +111,7 @@ test('坏孔或坏煤厚仅阻断依赖分项，取消信号向上传递', async
   const rich = join(dir, String(mine.specificCapacityFile))
   const q = await readFile(rich, 'utf8')
   await writeFile(rich, q.replace('0.172', ''))
-  const run = () => analyzeStaticWaterHazard(mine, face, dir, signal)
+  const run = () => runStaticAssessment(dir)
   const first = await run()
   assert.deepEqual(first.indicators.map(i => i.grade), [undefined,5,undefined])
   assert.match(first.indicators[0].reason!, /第2行/)
@@ -110,7 +121,7 @@ test('坏孔或坏煤厚仅阻断依赖分项，取消信号向上传递', async
   const second = await run()
   assert.deepEqual(second.indicators.map(i => i.grade), [5,undefined,undefined])
   assert.match(second.indicators[1].reason!, /第3行/)
-  await assert.rejects(analyzeStaticWaterHazard(mine, face, dir, AbortSignal.abort()), { name: 'AbortError' })
+  await assert.rejects(runStaticAssessment(dir, AbortSignal.abort()), { name: 'AbortError' })
 })
 
 const rectangle = (x0: number, y0: number, x1: number, y1: number): XY[] =>
@@ -145,20 +156,20 @@ test('坐标选择最近单孔，C5 取最近区域，两项使用各自必需�
     writeFile(join(dir,'water.csv'),csv([['积水区编号','顶点序号','X','Y'],
       ...withId('远',rectangle(2,70,4,76)),...withId('近',rectangle(20,40,23,45))])),
   ])
-  const spatial = await loadAssessmentSpatialData(settings,face,dir,signal)
+  const spatial = await loadSpatialData(settings, dir)
   assert.deepEqual(await selectNearestBorehole(settings,spatial),{ value:{ id:'end',distanceM:1 } })
   assert.deepEqual(await selectNearestBorehole({
     ...settings,boreholes:{ ...settings.boreholes, missing:{ code:'unknown' }, blank:{ code:'104' }, duplicate:{ code:'105' } },
   },spatial), { value:{ id:'end',distanceM:1,skippedIds:['blank','duplicate','missing'] } })
   assert.match((await selectNearestBorehole({ ...settings,boreholes:{ end:{ code:'unknown' } } },spatial)).reason!,/监测点坐标/)
   assert.deepEqual(await measureWaterloggedDistance(settings,spatial),{ value:{ id:'近',distanceM:30 } })
-  assert.ok(listCatalogCsvFiles(settings).has('water.csv'))
-  assert.ok(listCatalogCsvFiles(settings).has('monitoring.csv'))
+  assert.ok(listConfiguredCsvFiles(settings).has('water.csv'))
+  assert.ok(listConfiguredCsvFiles(settings).has('monitoring.csv'))
   assert.match((await measureWaterloggedDistance({ ...settings,waterloggedAreasFile:'../outside.csv' },spatial)).reason!,/路径/)
 })
 
 test('每个积水区一行，读取边界坐标 JSON 和闭合顶点', async () => {
-  const loaded = await loadAssessmentSpatialData(mine,face,source,signal)
+  const loaded = await loadSpatialData()
   const rectangleRing = rectangle(0,0,80,10)
   const result = await measureWaterloggedDistance(mine,{
     ...loaded,

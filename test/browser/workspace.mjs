@@ -8,13 +8,13 @@ import { build } from 'esbuild'
 import assert from 'node:assert/strict'
 import { tools } from '../../src/index.ts'
 import { createRoofMapsStore } from '../../src/host.ts'
-import { createSnapshots, workspaceHandler } from '../../src/services/workspace/resources.ts'
-import { loadMineCatalog } from '../../src/services/roof-water-warning/mine-catalog.ts'
+import { createSnapshots, workspaceHandler } from '../../src/host.ts'
+import { loadMineConfig } from '../../src/services/roof-water-warning/mine-data.ts'
 import {
   formatPlatformCalendarTime as stamp,
   resolveAssessmentTime,
 } from '../../src/services/roof-water-warning/dynamic-assessment.ts'
-import { geologyName, workspaceRoute } from '../../src/services/workspace/contracts.ts'
+import { GEOLOGY_TOOL_NAME, WORKSPACE_ROUTE } from '../../src/contracts.ts'
 
 const root = resolve(import.meta.dirname, '../..')
 const require = createRequire(
@@ -25,10 +25,10 @@ const owner = {
   appId: 'test',
   userId: 'demo',
   sessionId: 'root',
-  tools: [geologyName, ...Object.values(tools).map((t) => t.capability.name)],
+  tools: [GEOLOGY_TOOL_NAME, ...Object.values(tools).map((t) => t.capability.name)],
 }
 const config = { appId: owner.appId, pluginRoot: root }
-const mine = await loadMineCatalog(join(root, 'dist/mines.yaml'))
+const mine = await loadMineConfig(join(root, 'dist/mines.yaml'))
 const points = [mine.rainfall, mine.inflow, mine.drainage, mine.boreholes.Z6].map((p, i) => ({
   PointId: p.pointId,
   Code: p.code,
@@ -71,6 +71,7 @@ function mock({ action, params }) {
   }
   return rows
 }
+let assessmentDelivery
 let turn = 0,
   denied = false
 const snapshots = createSnapshots()
@@ -114,11 +115,12 @@ const events={entries:[]}
 const binding={sessionId:'root',eventSource:{subscribe:()=>()=>{},getSnapshot:()=>events},session:{
   sessionId:'root',beginSubmission:()=>({requestId:crypto.randomUUID()}),
   async prompt(content,mode,signal,rpcId){
-    const {meta,run}=await window.executeJob(content[0].text)
+    const {meta,run,toolName,args}=await window.executeJob(content[0].text)
     const push=(type,data)=>events.entries.push({type:'event',event:{type,data,seq:run}})
     push('turn/start',{turn:run})
     push('user/message',{source:{kind:'user',rpcId}})
-    push('tool/result',{turn:run,meta})
+    push('tool/call',{turn:run,name:toolName,callId:String(run),arguments:JSON.stringify(args)})
+    push('tool/result',{turn:run,message:{role:'tool',toolCallId:String(run)},meta})
     push('turn/end',{turn:run,reason:{kind:'completed'}})
     return {ok:true,value:{accepted:true}}
   }
@@ -139,7 +141,7 @@ window.__ModuleLoader__={load({factory}){
   },
 })
 const server = createServer((req, res) => {
-  if (req.url.startsWith(workspaceRoute)) return handler(req, res)
+  if (req.url.startsWith(WORKSPACE_ROUTE)) return handler(req, res)
   if (req.url === '/client.js') return res.writeHead(200, { 'content-type': 'application/javascript' }).end(client)
   if (req.url === '/h.js')
     return res.writeHead(200, { 'content-type': 'application/javascript' }).end(harness.outputFiles[0].contents)
@@ -154,6 +156,10 @@ try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const page = await browser.newPage({ viewport: { width: 1410, height: 850 } })
+  await page.addInitScript(() => {
+    // 固定打印视图留待核对。PDF 由同一份离线 HTML 的 Chromium 打印生成。
+    window.print = () => { document.documentElement.dataset.testPrintInvoked = 'true' }
+  })
   const errors = []
   page.on('pageerror', (e) => {
     console.error(e)
@@ -171,7 +177,8 @@ try {
       agent: { session: { seq: turn }, ctx: { tools: { get: () => true } } },
     }
     const value = await tool.execute(ctx, config, args, exec)
-    return { meta: tool.presentationMeta(args, value), run: turn }
+    if (value.roofMaps) assessmentDelivery = value
+    return { meta: tool.presentationMeta(args, value), run: turn, toolName: tool.capability.name, args }
   })
   const shot = async (name) => {
     if (process.env.WH_PREVIEW) await page.screenshot({ path: join(process.env.WH_PREVIEW, name + '.png') })
@@ -189,6 +196,7 @@ try {
   await click('刷新')
   await page.getByText('查询于', { exact: false }).waitFor()
   assert.ok(await page.locator('.coal').evaluate((e) => e.scrollHeight <= e.clientHeight + 1))
+  assert.ok(await page.locator('.workspaceHome').evaluate(element => element.scrollHeight <= element.clientHeight + 1))
   await shot('home')
   await page.locator('.sensor').last().click()
   await click('查询历史')
@@ -218,11 +226,22 @@ try {
   await click('关闭')
   await click('开始研判')
   await page.locator('.overview').waitFor()
+  const overviewConclusion = await page.locator('.overview .summary').innerText()
+  assert.match(overviewConclusion, /红色预警/)
+  assert.match(overviewConclusion, /紧急规则 R1/)
   await shot('overview')
   await click('分析报告')
   await page.locator('article canvas').first().waitFor()
   assert.equal(await page.locator('article canvas').count(), 3)
-  if (process.env.WH_VERIFY_DELAY) await new Promise((r) => setTimeout(r, 61000))
+  assert.equal(await page.locator('article .summary').innerText(), overviewConclusion)
+  const headerTop = (await page.locator('.resultPage header').boundingBox()).y
+  await page.locator('.reportScroll').evaluate(element => { element.scrollTop = 450 })
+  assert.ok(await page.locator('.reportScroll').evaluate(element => element.scrollTop > 0))
+  assert.equal((await page.locator('.resultPage header').boundingBox()).y, headerTop)
+  if (process.env.WH_VERIFY_DELAY) {
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 61000))
+    assert.equal(ctx.coalWaterHazard.roofMaps.take(owner, assessmentDelivery.roofMaps), undefined)
+  }
   await page.locator('article summary').first().click()
   const event = page.waitForEvent('download')
   await click('下载 HTML')
@@ -235,12 +254,17 @@ try {
   await offline.context().setOffline(true)
   await offline.setContent(html)
   assert.ok(await offline.evaluate(() => Array.from(document.images).every((i) => i.naturalWidth > 0)))
+  assert.equal(await offline.locator('article .summary').innerText(), overviewConclusion)
   const pdf = await offline.pdf({ format: 'A4', printBackground: true })
   assert.ok(pdf.length > 10000)
   if (process.env.WH_PREVIEW)
     await offline.pdf({ path: join(process.env.WH_PREVIEW, 'report.pdf'), format: 'A4', printBackground: true })
   await click('打印 / 保存 PDF')
-  await page.locator('iframe[title="研判报告打印"]').waitFor({ state: 'attached' })
+  const printFrame = page.frameLocator('iframe[title="研判报告打印"]')
+  await printFrame.locator('html[data-test-print-invoked]').waitFor({ state: 'attached' })
+  assert.equal(await printFrame.locator('article .summary').innerText(), overviewConclusion)
+  assert.equal(await printFrame.locator('figure img').count(), 3)
+  assert.equal(await printFrame.locator('details[open]').count(), 3)
   assert.equal(turn, 6)
   await page.reload()
   await page.locator('.overview').waitFor()
@@ -253,6 +277,10 @@ try {
   await page.locator('.geo').waitFor()
   await shot('mobile')
   assert.ok(await page.locator('.wh').evaluate((e) => e.scrollWidth <= e.clientWidth))
+  await click('查看本次结果')
+  await click('分析报告')
+  assert.ok(await page.locator('.wh').evaluate(element => element.scrollWidth <= element.clientWidth))
+  assert.ok(await page.locator('.reportScroll').evaluate(element => element.scrollWidth <= element.clientWidth))
   await page.evaluate(() => window.switchSession())
   await page.getByText('尚未获取', { exact: false }).waitFor()
   assert.equal(await page.locator('.overview').count(), 0)
