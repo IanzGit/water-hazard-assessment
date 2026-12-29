@@ -107,18 +107,17 @@ function renderAssessmentMarkdown(result: RoofWarningResult) {
   if (result.static) {
     const { indicators, areaM2, basis } = result.static
     lines.push('', '### 静态试算', '', '采用当前本矿边界、钻孔和煤厚资料。参考间距、保护层系数及分级判据待专业核定，试算等级不能证明现场实际导通。',
-      '', '| 工作面指标 | 面积加权均值 | 等级 | 有效覆盖率 | 说明 |', '|---|---:|---|---:|---|')
+      '', '| 工作面指标 | 面积加权均值 | 等级 | 说明 |', '|---|---:|---|---|')
     for (const item of indicators) {
       const mean = item.value === undefined ? '—' : `${item.value.toFixed(item.kind === 'richness' ? 6 : 4)} ${item.unit}`
       const grade = item.grade ? `${item.grade} 级 · ${item.levels[item.grade - 1]}` : '—'
-      lines.push(`| ${indicatorNames[item.kind]} | ${mean} | ${grade} | ${areaM2 ? percent(item.coverage) : '—'} | ${clean(item.reason ?? '')} |`)
+      lines.push(`| ${indicatorNames[item.kind]} | ${mean} | ${grade} | ${clean(item.reason ?? '')} |`)
     }
     if (areaM2) {
       lines.push('', `工作面总面积 ${areaM2.toFixed(2)} m²，以下各格为面积（m²）及占工作面比例。`,
-        '', '| 分区 | 1 级 | 2 级 | 3 级 | 4 级 | 5 级 | 未分级 |', '|---|---:|---:|---:|---:|---:|---:|')
+        '', '| 分区 | 1 级 | 2 级 | 3 级 | 4 级 | 5 级 |', '|---|---:|---:|---:|---:|---:|')
       for (const item of indicators) {
-        const areas = [...item.areaByGradeM2, item.missingAreaM2]
-        lines.push(`| ${item.title} | ${areas.map(a => a.toFixed(2) + '（' + percent(a / areaM2) + '）').join(' | ')} |`)
+        lines.push(`| ${item.title} | ${item.areaByGradeM2.map(a => a.toFixed(2) + '（' + percent(a / areaM2) + '）').join(' | ')} |`)
       }
     }
     for (const description of basis) lines.push('', clean(description))

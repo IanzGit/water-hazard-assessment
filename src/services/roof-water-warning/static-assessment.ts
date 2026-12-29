@@ -24,11 +24,11 @@ export async function analyzeStaticWaterHazard(
   const maps: RoofMapDto[] = []
   if (!boundaries.value) {
     return {
-      areaM2: 0, sources, basis, mapData: undefined,
+      areaM2: 0, sources, basis,
       indicatorsByKind: {
-        richness: summarizeZone('richness', 0, [], boundaries.reason),
-        channel: summarizeZone('channel', 0, [], boundaries.reason),
-        hazard: summarizeZone('hazard', 0, [], boundaries.reason),
+        richness: summarizeZone('richness', [], boundaries.reason),
+        channel: summarizeZone('channel', [], boundaries.reason),
+        hazard: summarizeZone('hazard', [], boundaries.reason),
       },
     }
   }
@@ -40,9 +40,10 @@ export async function analyzeStaticWaterHazard(
       const grades = new Array<number>(grid.rows * grid.columns).fill(0)
       for (const { index, value } of cells) grades[index] = zoneGrade(kind, value)
       const { title, levels } = STATIC_ZONE_DEFINITIONS[kind]
-      maps.push({ kind, title: title + '分区图', levels, grid, grades, coveredEastings })
+      maps.push({ kind, title: title + '分区图', levels, grid, grades,
+        ...(coveredEastings ? { coveredEastings } : {}) })
     }
-    return summarizeZone(kind, areaM2, cells, reason)
+    return summarizeZone(kind, cells, reason)
   }
 
   // 井田图按井田裁剪，指标的权重只取同一网格与目标工作面的相交面积。
@@ -74,7 +75,7 @@ export async function analyzeStaticWaterHazard(
     richness = summarizeAndAddMap('richness', richnessCells, mineGrid)
     basis.push(`富水性采用 ${samples.length} 孔球状克里金插值，井田每轴 150 个节点。钻孔凸包外的预测属于空间外推。`)
   } catch (error) {
-    richness = summarizeZone('richness', areaM2, [], spatialIssue(error, signal))
+    richness = summarizeZone('richness', [], spatialIssue(error, signal))
   }
 
   // 导水通道和静态危险性共用工作面网格。静态危险性在通道计算点重新预测富水性。
@@ -120,13 +121,13 @@ export async function analyzeStaticWaterHazard(
     basis.push(`保护对象为${aquifer}，参考间距 ${spacingM} m，裂采比 ${fractureMiningRatio}，保护层系数 ${protectionFactor}。10 m 网格按局部煤厚试算采高，公式仅适用于 1～10 m。`)
     if (hasValidHazardWeights) basis.push(`静态危险性指数 = ${richnessWeight} × 同点富水性等级 + ${channelWeight} × 导水通道等级。`)
   } catch (error) {
-    channel = summarizeZone('channel', areaM2, [], spatialIssue(error, signal))
-    hazard = summarizeZone('hazard', areaM2, [], '缺少可用的导水通道等级')
+    channel = summarizeZone('channel', [], spatialIssue(error, signal))
+    hazard = summarizeZone('hazard', [], '缺少可用的导水通道等级')
   }
   return { areaM2, indicatorsByKind: { richness, channel, hazard }, sources, basis,
-    mapData: maps.length
-      ? { version: 3 as const, mine: mine.name, workface, mineBoundary, faceBoundary, samples: boreholeMarkers, maps }
-      : undefined }
+    ...(maps.length
+      ? { mapData: { version: 3 as const, mine: mine.name, workface, mineBoundary, faceBoundary, samples: boreholeMarkers, maps } }
+      : {}) }
 }
 
 // 积水区和长观孔空间关联
@@ -183,7 +184,7 @@ export function zoneGrade(kind: StaticMapKind, value: number) {
   return 1 + limits.filter(limit => value >= limit).length
 }
 
-export function summarizeZone(kind: StaticMapKind, areaM2: number, cells: ZoneValue[], issue?: string): StaticIndicator {
+export function summarizeZone(kind: StaticMapKind, cells: ZoneValue[], issue?: string): StaticIndicator {
   const areaByGradeM2 = [0, 0, 0, 0, 0]
   let covered = 0
   let mean = 0
@@ -193,12 +194,9 @@ export function summarizeZone(kind: StaticMapKind, areaM2: number, cells: ZoneVa
     covered += area
     mean += (value - mean) * (area / covered)
   }
-  const missingAreaM2 = Math.abs(areaM2 - covered) < 1e-6 ? 0 : Math.max(0, areaM2 - covered)
-  const result = { kind, ...STATIC_ZONE_DEFINITIONS[kind], areaByGradeM2, missingAreaM2,
-    coverage: areaM2 ? 1 - missingAreaM2 / areaM2 : 0 }
+  const result = { kind, ...STATIC_ZONE_DEFINITIONS[kind], areaByGradeM2 }
   if (!covered) return { ...result, reason: issue ?? '工作面内无有效计算面积' }
-  return { ...result, value: mean, grade: zoneGrade(kind, mean),
-    reason: missingAreaM2 ? '仅代表有效区域，资料未覆盖或无法计算的位置未分级' : undefined }
+  return { ...result, value: mean, grade: zoneGrade(kind, mean) }
 }
 
 export function protectionMarginM(heightM: number, fractureMiningRatio: number, spacingM: number, protectionFactor: number) {

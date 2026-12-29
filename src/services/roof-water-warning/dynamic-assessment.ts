@@ -2,7 +2,7 @@ import type { Execution } from '../../../../../shared/plugin-contract.ts'
 import { authorizeTool } from '../../../../../shared/runtime/authorization.ts'
 import { GEOLOGY_TOOL_NAME } from '../../contracts.ts'
 import type {
-  MonitoringMetric, MonitoringPointConfig, BoreholeSelection, DynamicIndicator, MonitoringSource,
+  MonitoringMetric, BoreholeSelection, DynamicIndicator, MonitoringSource,
   MonitoringQuery, MonitoringReading, MonitoringSnapshot,
 } from '../../contracts.ts'
 import { asRecord, type ConfigFields, type MineConfig } from './mine-data.ts'
@@ -14,7 +14,7 @@ const MONITORING_DEFINITIONS = {
   borehole: { title: '24 h 水位降幅', valueTypeId: 12001, unit: 'm', resultUnit: 'm' },
 }
 
-// 监测数据接入：仅此处处理 DSH 服务、平台响应、测点核验、来源记录及复核。
+// 监测数据接入：仅此处处理 DSH 服务、平台响应、点号映射、来源记录及复核。
 
 const MONITORING_APIS = {
   points: { action: 'water-point-definitions', path: '/Monitor/MPoint/GetPointInfo' },
@@ -167,15 +167,7 @@ const matchesPlatformId = (value: unknown, id: number) =>
 const formatMonitoringError = (error: unknown) =>
   error instanceof WaterHazardAPIError ? error.message : '平台查询失败'
 
-function matchesSampleIdentity(row: MonitoringApiRow, point: PlatformMonitoringPoint) {
-  return (row.UnitId == null || matchesPlatformId(row.UnitId, point.unitId)) &&
-    (row.SubSysId == null || matchesPlatformId(row.SubSysId, point.subSysId)) &&
-    (row.Code == null || row.Code === point.code) &&
-    (row.ValueTypeId == null || matchesPlatformId(row.ValueTypeId, point.valueTypeId)) &&
-    (row.Unit == null || normalizeUnit(row.Unit) === point.unit)
-}
-
-type PlatformMonitoringPoint = Omit<MonitoringPointConfig, 'metric'> & { unitId: number; subSysId: number }
+type PlatformMonitoringPoint = { pointId: number; code: string; name: string; unit: string }
 type ParsedPlatformReading = ReturnType<typeof parsePlatformCalendarTime> & { value: number | null; isValid: boolean }
 type ValidMonitoringReading = ReturnType<typeof parsePlatformCalendarTime> & { value: number }
 type History = (startMs: number, endMs: number) => Promise<ValidMonitoringReading[]>
@@ -184,50 +176,18 @@ const RAINFALL_WINDOW_HOURS = [3, 6, 12]
 const MAX_HISTORY_RECORDS = 150_000
 const HISTORY_SEGMENT_MS = 7 * DAY_MS
 
-function positiveId(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-}
-
-function resolvePlatformMonitoringPoint(
-  rows: MonitoringApiRow[], code: string, unitId: number, subSysId: number,
-  configuredPoint?: { metric: MonitoringMetric; binding: ConfigFields },
-): { point: PlatformMonitoringPoint; reason?: never } | { point?: never; reason: string } {
-  const matches = rows.filter(row => row.Code === code &&
-    matchesPlatformId(row.UnitId, unitId) && matchesPlatformId(row.SubSysId, subSysId))
-  const [definition] = matches
-  const pointId = Number(definition?.PointId)
-  if (matches.length !== 1 || ![pointId, unitId, subSysId].every(positiveId) ||
-      rows.filter(row => matchesPlatformId(row.PointId, pointId)).length !== 1 ||
-      (configuredPoint && configuredPoint.binding.pointId !== pointId)) {
-    return { reason: '测点绑定、归属或数据口径不匹配，请核实' }
+function resolvePlatformMonitoringPoint(rows: MonitoringApiRow[], code: string): PlatformMonitoringPoint | undefined {
+  const definition = rows.find(row => row.Code === code)
+  if (!definition) return undefined
+  return {
+    pointId: Number(definition.PointId), code, unit: normalizeUnit(definition.Unit),
+    name: typeof definition.Name === 'string' ? definition.Name.trim() : '',
   }
-  const unit = normalizeUnit(definition.Unit)
-  const valueTypeId = Number(definition.ValueTypeId)
-  if (configuredPoint) {
-    const { metric } = configuredPoint
-    const expected = MONITORING_DEFINITIONS[metric]
-    if (metric === 'rainfall' && (unit !== expected.unit || ![false, 0, '0', 'false'].some(value => value === definition.IsSum))) {
-      return { reason: '测点定义未确认非累计的分钟雨强（mm/min）' }
-    }
-    if (metric === 'drainage' && !isMarkedValid(definition.IsSum)) {
-      return { reason: '测点绑定、归属或数据口径不匹配，请核实' }
-    }
-    if (!matchesPlatformId(definition.ValueTypeId, expected.valueTypeId) || unit !== expected.unit) {
-      return { reason: '测点类型或单位不匹配，请核实' }
-    }
-  } else if (!unit || !positiveId(valueTypeId)) {
-    return { reason: '测点类型或单位不匹配，请核实' }
-  }
-  const name = typeof definition.Name === 'string' ? definition.Name.trim() : ''
-  return { point: { pointId, unitId, subSysId, valueTypeId, unit, code, name } }
 }
 
 function parsePlatformMonitoringReading(
-  row: MonitoringApiRow, point: PlatformMonitoringPoint, kind: 'raw' | 'hourly' | 'realtime',
+  row: MonitoringApiRow, kind: 'raw' | 'hourly' | 'realtime',
 ): ParsedPlatformReading {
-  if (!matchesPlatformId(row.PointId, point.pointId) || !matchesSampleIdentity(row, point)) {
-    throw new WaterHazardAPIError('测点归属或单位不符')
-  }
   const isHourly = kind === 'hourly'
   const observedAt = parsePlatformCalendarTime(isHourly ? row.StaTime : row.ValueTime)
   if (isHourly && !observedAt.timestampKey.endsWith(':00:00.0000000')) {
@@ -250,7 +210,7 @@ async function readAssessmentHistory(
   }, signal)
   const samplesByTime = new Map<string, ValidMonitoringReading>()
   for (const row of rows) {
-    const sample = parsePlatformMonitoringReading(row, point, kind)
+    const sample = parsePlatformMonitoringReading(row, kind)
     if (sample.calendarMs < windowStartMs || sample.calendarMs >= windowEndMs) {
       throw new WaterHazardAPIError('历史数据超出请求区间')
     }
@@ -263,8 +223,7 @@ async function readAssessmentHistory(
 async function readRainSnapshot(read: ReadMonitoringRows, point: PlatformMonitoringPoint, assessmentTimeMs: number, signal: AbortSignal) {
   const rows = await readMonitoringApi(read, 'realtime', { pointIds: String(point.pointId) }, signal)
   if (!rows.length) return undefined
-  if (rows.length !== 1) throw new WaterHazardAPIError('实时数据测点归属或单位不符')
-  const sample = parsePlatformMonitoringReading(rows[0], point, 'realtime')
+  const sample = parsePlatformMonitoringReading(rows[0], 'realtime')
   if (!atOrBefore(sample, assessmentTimeMs)) return undefined
   if (!sample.isValid || sample.value === null || sample.value < 0) {
     throw new WaterHazardAPIError('测点状态异常或实时读数无效')
@@ -307,37 +266,23 @@ export async function queryMonitoring(
   read: ReadMonitoringRows,
   signal: AbortSignal,
 ): Promise<MonitoringSnapshot> {
-  if (!positiveId(mine.subSysId) || !codes.length)
-    throw Error('未配置有效测点')
-  if (job.mode === 'history' && codes.filter((c) => c === job.code).length !== 1) throw Error('台账测点无效或重复')
-  const pointRows = await readMonitoringApi(read, 'points', { subSysId: mine.subSysId }, signal)
-  const configuredBindings = [
-    { metric: 'rainfall', binding: asRecord(mine.rainfall) },
-    { metric: 'inflow', binding: asRecord(mine.inflow) },
-    { metric: 'drainage', binding: asRecord(mine.drainage) },
-    ...Object.values(asRecord(mine.boreholes)).map(binding => ({ metric: 'borehole' as const, binding: asRecord(binding) })),
-  ] satisfies { metric: MonitoringMetric; binding: ConfigFields }[]
-  const resolveStation = (code: string) => {
-    const configuredPoint = configuredBindings.find(({ binding }) => binding.code === code)
-    return resolvePlatformMonitoringPoint(pointRows, code, Number(mine.platformUnitId), Number(mine.subSysId), configuredPoint).point
-  }
+  const pointRows = await readMonitoringApi(read, 'points', { subSysId: Number(mine.subSysId) }, signal)
+  const resolveStation = (code: string) => resolvePlatformMonitoringPoint(pointRows, code)
   const fetchedAt = formatPlatformCalendarTime(resolveAssessmentTime(undefined))
   if (job.mode === 'current') {
-    const points = codes.map((code) =>
-      codes.indexOf(code) === codes.lastIndexOf(code) ? resolveStation(code) : undefined,
-    )
+    const points = codes.map(resolveStation)
     const ids = points.flatMap((p) => (p ? [p.pointId] : []))
     const current = ids.length
       ? await readMonitoringApi(read, 'realtime', { pointIds: ids.join(',') }, signal)
       : []
     const readings = points.map((point, i) => {
       const empty = { code: codes[i], time: '', unit: point?.unit ?? '', value: null }
-      if (!point) return { ...empty, status: '定义不匹配' }
+      if (!point) return { ...empty, status: '未找到测点' }
       const samples = current.filter((r) => matchesPlatformId(r.PointId, point.pointId))
       if (!samples.length) return { ...empty, status: '无数据' }
       if (samples.length === 1) {
         try {
-          const sample = parsePlatformMonitoringReading(samples[0], point, 'realtime')
+          const sample = parsePlatformMonitoringReading(samples[0], 'realtime')
           return { ...empty, time: sample.time, value: sample.value, status: sample.isValid ? '有效' : '无效' }
         } catch (error) {
           signal.throwIfAborted()
@@ -349,7 +294,7 @@ export async function queryMonitoring(
     return { job, readings, fetchedAt }
   }
   const point = resolveStation(job.code)
-  if (!point) throw Error('无法核实测点定义')
+  if (!point) throw Error('未找到测点')
   const samplesInRange: ParsedPlatformReading[] = []
   let cursor = parsePlatformCalendarTime(job.start).calendarMs
   const end = parsePlatformCalendarTime(job.end).calendarMs
@@ -367,7 +312,7 @@ export async function queryMonitoring(
     )
     if (samplesInRange.length + samples.length > MAX_HISTORY_RECORDS) throw Error('记录过多，请缩小查询范围')
     for (const row of samples) {
-      const sample = parsePlatformMonitoringReading(row, point, job.interval)
+      const sample = parsePlatformMonitoringReading(row, job.interval)
       if (sample.calendarMs < cursor || sample.calendarMs >= next) throw Error('时间超出请求区间')
       samplesInRange.push(sample)
     }
@@ -419,40 +364,20 @@ export async function analyzeDynamicWarnings(
   read: ReadMonitoringRows, mine: MineConfig, borehole: BoreholeSelection, time: number, signal: AbortSignal,
   currentAssessment = false,
 ): Promise<DynamicIndicator[]> {
-  const { platformUnitId: unitId } = mine
   const targets = monitoringTargets(mine, borehole)
-  const catalogs = new Map<number, Promise<MonitoringApiRow[]>>()
   const results: DynamicIndicator[] = []
   for (const target of targets) {
     signal.throwIfAborted()
     const { binding, title, metric, location } = target
     const { pointId, code } = binding
-    const subSysId = binding.subSysId ?? mine.subSysId
     const missing = (reason: string) => results.push(...unavailable(target, reason))
     if (target.reason) {
       missing(target.reason)
       continue
     }
-    if (!positiveId(unitId) || !positiveId(subSysId) || !positiveId(pointId) || typeof code !== 'string' || !code.trim()) {
-      missing('未配置有效的监测点或矿井归属')
-      continue
-    }
-    if (targets.some(other => other !== target && (other.binding.pointId === pointId || other.binding.code === code))) {
-      missing('测点重复绑定，请核实')
-      continue
-    }
+    const pointCode = String(code)
+    const point = { pointId: Number(pointId), code: pointCode, name: pointCode, unit: MONITORING_DEFINITIONS[metric].unit }
     try {
-      let catalog = catalogs.get(subSysId)
-      if (!catalog) {
-        catalog = readMonitoringApi(read, 'points', { subSysId }, signal)
-        catalogs.set(subSysId, catalog)
-      }
-      const pointResolution = resolvePlatformMonitoringPoint(await catalog, code, unitId, subSysId, { metric, binding })
-      if (!pointResolution.point) {
-        missing(pointResolution.reason)
-        continue
-      }
-      const { point } = pointResolution
       const base = { metric, title, unit: MONITORING_DEFINITIONS[metric].resultUnit, pointName: point.name }
       const history: History = (start, end) => readAssessmentHistory(read, point, metric, start, end, signal)
       switch (metric) {
@@ -585,7 +510,7 @@ async function assessInflow(history: History, assessmentTimeMs: number, signal: 
     return { evidence: `${periods}，小时统计不可用，${formatMonitoringError(error)}` }
   }
 
-  // StaTime 是小时起点。历史读数已核验整点、状态及测点归属。
+  // StaTime 是小时起点。历史读数已核验整点、状态和记录时间。
   const flowRateByHour = new Map(hourlyReadings.map(r => [r.calendarMs, r.value]))
   const issues: string[] = []
   function calculatePeriodVolumeM3(period: string, periodStartMs: number, periodEndMs: number) {

@@ -23,8 +23,8 @@ const mine = {
 }
 const reading = (PointId: number, t: number, Value: number) => ({ PointId, ValueTime: stamp(t), ValueValid: 1, Value })
 const rowsOf = (n: number, fn: (i: number) => StaticDataRow) => Array.from({ length: n }, (_, i) => fn(i))
-const history = (rows: StaticDataRow[], definitions: StaticDataRow[] = catalog, realtime: StaticDataRow[] = []): ReadMonitoringRows => async ({ action, params }) => {
-  if (action === 'water-point-definitions') return definitions
+const history = (rows: StaticDataRow[], _definitions: StaticDataRow[] = catalog, realtime: StaticDataRow[] = []): ReadMonitoringRows => async ({ action, params }) => {
+  assert.notEqual(action, 'water-point-definitions')
   if (action === 'water-point-realtime') {
     assert.equal(params.pointIds,'1')
     return realtime
@@ -54,41 +54,12 @@ test('服务响应必须成功且完整，拒绝预览、截断和错误', () =>
   }
 })
 
-test('未通过测点目录核验不取历史，校验测点编码、矿井、累计属性和单位', async () => {
-  const inputs: string[] = []
-  const missing = await analyzeDynamicWarnings(async req => {
-    inputs.push(req.action)
-    return []
-  }, current, nearest, time, signal)
-  assert.deepEqual(inputs, ['water-point-definitions'])
-  assert.match(missing[3].evidence,/不匹配/)
-  assert.match(missing[4].evidence,/不匹配/)
-  for (const patch of [{ Code: 'other' }, { UnitId: 9 }, { Unit: 'mm' }, { PointId: 999 }, { SubSysId: 1 }, { IsSum:false }]) {
-    const definitions = catalog.map(item => item.PointId === 3 ? { ...item, ...patch } : item)
-    const results = await analyzeDynamicWarnings(history([reading(3,time,99999)], definitions), mine, nearest, time, signal)
-    assert.match(results[4].evidence, /不匹配/)
-    assert.equal(results[4].value, undefined)
-  }
-  const cross = await run([{ ...reading(3,time,99999), UnitId: 2 }])
-  assert.match(cross[4].evidence, /归属/)
-})
-
 const minute = 60_000
 const rainSnapshot = (when: number, value: number) => ({
   ...rainPoint, ...reading(1,when,value), DevStatusId:110, ValueStatusId:1,
 })
 const rain = async (read: ReadMonitoringRows, t = time, currentAssessment = false) =>
   (await analyzeDynamicWarnings(read, mine, nearest, t, signal, currentAssessment)).slice(0,3)
-
-test('降雨单位须明确为非累计分钟雨强，单独的 mm 和累计测点均不计算', async () => {
-  for (const patch of [{ Unit:'mm' }, { IsSum:true }]) {
-    const items = await rain(async request => {
-      assert.equal(request.action,'water-point-definitions')
-      return [{ ...rainPoint, ...patch }]
-    })
-    assert.ok(items.every(i => i.value === undefined && /分钟雨强/.test(i.evidence)))
-  }
-})
 
 test('分钟网格相对 T 布置，沿用分钟开始前最后有效读数，拼接实时并排除迟于 T 的小数秒', async () => {
   const t = time + 17_000
@@ -125,7 +96,7 @@ test('当前窗口无有效历史时，正常且有效的近期实时零值可�
   for (const row of [
     rainSnapshot(time-30_000,0.7), rainSnapshot(time-20*minute,0), rainSnapshot(time+1000,0),
     { ...rainSnapshot(time,0), DevStatusId:116 }, { ...rainSnapshot(time,0), ValueStatusId:0 },
-    { ...rainSnapshot(time,0), ValueValid:0 }, { ...rainSnapshot(time,0), UnitId:20002 },
+    { ...rainSnapshot(time,0), ValueValid:0 },
   ]) {
     assert.ok((await rain(history([],catalog,[row]),time,true)).every(i => i.value === undefined))
   }
@@ -239,7 +210,7 @@ test('排水量取当日最近有效累计，不跨日、不累加，包含 T �
       }]))[4]
       assert.equal(item.value, n + offset)
       assert.equal(item.grade, i+1+offset)
-      assert.equal(item.pointName, '平台新名称')
+      assert.equal(item.pointName, '3')
       assert.equal(item.evidence,'实际采集时间 ' + stamp(time))
     }
   }

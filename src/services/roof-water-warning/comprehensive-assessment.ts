@@ -24,7 +24,8 @@ function assessMonitoringComposite(inputs: ComprehensiveAssessmentInputs): Monit
   const yellow = grades.filter(g => g === 2).length
   if (grades.includes(4) || orange >= 2) return { grade: 4, missing }
   const minimum = orange || yellow >= 2 ? 3 : yellow ? 2 : 0
-  return missing.length ? { minimum: minimum || undefined, missing } : { grade: minimum, missing }
+  if (missing.length) return minimum ? { minimum, missing } : { missing }
+  return { grade: minimum, missing }
 }
 
 const matches = (grade: number | undefined, condition: (grade: number) => boolean): RuleCheck =>

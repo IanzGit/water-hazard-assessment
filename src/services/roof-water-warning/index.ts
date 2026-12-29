@@ -89,9 +89,12 @@ export async function analyzeRoofWaterWarning(
   return {
     assessment: {
       ...assessment, status, mineId: mine.mineId, mineName: mine.name, catalogRevision: mine.revision,
-      static: staticSummary, dynamic: dynamicIndicators, distance: waterloggedDistance, comprehensive,
-      spatialSources: scope === 'dynamic' ? spatial.sources : undefined,
-      monitoringSource: dynamicAssessment?.source,
+      ...(staticSummary ? { static: staticSummary } : {}),
+      ...(dynamicIndicators ? { dynamic: dynamicIndicators } : {}),
+      ...(waterloggedDistance ? { distance: waterloggedDistance } : {}),
+      ...(comprehensive ? { comprehensive } : {}),
+      ...(scope === 'dynamic' ? { spatialSources: spatial.sources } : {}),
+      ...(dynamicAssessment?.source ? { monitoringSource: dynamicAssessment.source } : {}),
     },
     maps: staticAssessment?.mapData,
   }

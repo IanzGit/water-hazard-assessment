@@ -102,8 +102,6 @@ export type StaticIndicator = {
   value?: number
   grade?: number
   areaByGradeM2: number[]
-  coverage: number
-  missingAreaM2: number
   reason?: string
 }
 export type StaticResult = {

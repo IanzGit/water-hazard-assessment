@@ -50,7 +50,6 @@ function StaticAssessmentTable({ assessmentResult }: { assessmentResult: Assessm
             <th>静态指标</th>
             <th>代表值</th>
             <th>等级</th>
-            <th>覆盖率</th>
           </tr>
         </thead>
         <tbody>
@@ -64,7 +63,6 @@ function StaticAssessmentTable({ assessmentResult }: { assessmentResult: Assessm
                 {formatIndicatorValue(i.value)} {i.unit}
               </td>
               <td>{i.grade ? i.grade + ' 级 · ' + i.levels[i.grade - 1] : '—'}</td>
-              <td>{assessmentResult.static?.areaM2 ? (i.coverage * 100).toFixed(2) + '%' : '—'}</td>
             </tr>
           ))}
         </tbody>
@@ -186,14 +184,13 @@ function AssessmentEvidence({ assessmentResult, full }: { assessmentResult: Asse
                 {[1, 2, 3, 4, 5].map((i) => (
                   <th key={i}>{i} 级</th>
                 ))}
-                <th>未分级</th>
               </tr>
             </thead>
             <tbody>
               {assessmentResult.static?.indicators.map((i) => (
                 <tr key={i.kind}>
                   <td>{i.title}</td>
-                  {[...i.areaByGradeM2, i.missingAreaM2].map((a, j) => (
+                  {i.areaByGradeM2.map((a, j) => (
                     <td key={j}>{a.toFixed(2)}</td>
                   ))}
                 </tr>

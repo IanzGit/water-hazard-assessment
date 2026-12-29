@@ -80,7 +80,7 @@ test('煤厚明细只读取对应 CSV，登记无边界及井田外边界均不�
   assert.equal(overview.faces.F2.length, 3)
 })
 
-test('当前值区分有效零、异常、无数据与测点未核验', async () => {
+test('当前值区分有效零、异常、无数据与未找到测点', async () => {
   const { mine } = await loadMineDataContext(config, signal)
   const definitions = ['zero', 'invalid', 'missing'].map((code, offset) => ({
     Code: code, PointId: offset + 1, UnitId: mine.platformUnitId, SubSysId: mine.subSysId,
@@ -94,11 +94,11 @@ test('当前值区分有效零、异常、无数据与测点未核验', async ()
     signal,
   )
   assert.deepEqual(snapshot.readings.map(reading => [reading.code, reading.status, reading.value]), [
-    ['zero', '有效', 0], ['invalid', '无效', 0], ['missing', '无数据', null], ['unknown', '定义不匹配', null],
+    ['zero', '有效', 0], ['invalid', '无效', 0], ['missing', '无数据', null], ['unknown', '未找到测点', null],
   ])
 })
 
-test('历史按七天分段，保留合法重复采样与无效标记，拒绝错误归属、额外参数和非法点号', async () => {
+test('历史按七天分段，保留合法重复采样与无效标记，校验查询参数并按点号取数', async () => {
   const { mine } = await loadMineDataContext(config, signal)
   const d = {
     UnitId: mine.platformUnitId,
@@ -130,15 +130,15 @@ test('历史按七天分段，保留合法重复采样与无效标记，拒绝�
   assert.throws(() => validateMonitoringQuery({ ...job, userId: 'b' }))
   assert.throws(() => validateMonitoringQuery({ ...job, start: job.end }))
   await assert.rejects(queryMonitoring(mine, ['other'], job, async () => [], signal))
-  await assert.rejects(
-    queryMonitoring(
-      mine,
-      ['code'],
-      job,
-      async (req) => (req.action === 'water-point-definitions' ? [d] : [{ ...sample, UnitId: 5 }]),
-      signal,
-    ),
+  let crossRequests = 0
+  const crossUnit = await queryMonitoring(
+    mine,
+    ['code'],
+    job,
+    async (req) => (req.action === 'water-point-definitions' ? [d] : ++crossRequests === 1 ? [{ ...sample, UnitId: 5 }] : []),
+    signal,
   )
+  assert.equal(crossUnit.readings[0].value, 0)
 })
 
 test('结果必须来自匹配 rpcId 的轮次，同一回执去重，多次执行、工作面错配和模型文本不能冒充结果', () => {

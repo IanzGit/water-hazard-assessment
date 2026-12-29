@@ -73,22 +73,20 @@ test('静态分级临界值、经验公式适用范围、裂采比取大及煤�
   assert.throws(() => buildRichnessModel([0, 1, 2].map(x => ({ eastingM: x, northingM: x, specificCapacity: x }))), /共线/)
 })
 
-test('边界裁剪后按有效面积对原始数值加权，保留零值和未分级面积', async () => {
+test('边界裁剪后按有效面积对原始数值加权，保留零值', async () => {
   const cells = await buildClippedGridCells({ origin: [0,0], step: [10,10], columns: 2, rows: 1 },
     [[0,0],[19,0],[19,10],[0,10]], signal, [p => 15 - p[0]])
   assert.deepEqual(cells.map(c => [c.clippedAreaM2, c.coveredAreaM2]), [[100,100],[90,50]])
-  const summary = summarizeZone('richness', 190, cells.map(c => ({
+  const summary = summarizeZone('richness', cells.map(c => ({
     index: c.index, areaM2: c.coveredAreaM2, value: c.index ? 0.3 : 0,
   })))
   close(summary.value!, 0.1)
   assert.equal(summary.grade, 2)
   assert.deepEqual(summary.areaByGradeM2, [100,0,0,0,50])
-  close(summary.coverage, 150 / 190)
-  assert.equal(summary.missingAreaM2, 40)
-  assert.equal(summarizeZone('channel', 190, []).grade, undefined)
+  assert.equal(summarizeZone('channel', []).grade, undefined)
 })
 
-test('红柳当前 CSV 复算，三项面积守恒，井田图与两张工作面图分别使用约定网格', async () => {
+test('红柳当前 CSV 复算，井田图与两张工作面图分别使用约定网格', async () => {
   const { areaM2, indicators, mapData, sources } = await runStaticAssessment()
   close(areaM2, 518644.84932352)
   assert.equal(sources.length, 4)
@@ -99,8 +97,6 @@ test('红柳当前 CSV 复算，三项面积守恒，井田图与两张工作面
   for (const [i, item] of indicators.entries()) {
     close(item.value!, [0.15938275, -111.10822329, 5][i])
     assert.equal(item.grade, 5)
-    close(item.missingAreaM2, i ? 4410.289411 : 0)
-    close(item.areaByGradeM2.reduce((a,b) => a+b) + item.missingAreaM2, areaM2)
   }
 })
 

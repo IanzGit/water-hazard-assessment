@@ -3,6 +3,7 @@ import { test, type TestContext } from 'node:test'
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
+import { snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { roofWaterWarningTool as tool } from '../src/tools/analyze-roof-water-warning.ts'
 import { createRoofMapsStore } from '../src/host.ts'
 import { visibleViews } from '../src/client.ts'
@@ -18,6 +19,12 @@ const config = {
 const args = { workface, assessment_time: '2025-06-15 14:35:00' }
 const point = { UnitId: 10001, SubSysId: 1025, PointId: 18415640, Code: '64018101860205MN050226000004WaterLevel',
   Name: 'Z6 监测孔', ValueTypeId: 12001, Unit: 'm' }
+
+function assertLossless(value: any) {
+  const snapshot = snapshotJsonValue(value)
+  assert.notEqual(snapshot, undefined)
+  assert.deepEqual(JSON.parse(JSON.stringify(snapshot)), snapshot)
+}
 
 async function configured(t: TestContext, customize = (yaml: string) => yaml) {
   const root = await mkdtemp(resolve(tmpdir(),'roof-monitor-'))
@@ -52,7 +59,8 @@ function fixture() {
         assert.deepEqual([service,version,op,query.tool], ['control-platform-access.v1',1,'execute','geology'])
         const { action, params } = query.arguments
         calls.push(action)
-        if (action === 'water-point-definitions') return { source: { complete: true }, rows: [point] }
+        assert.notEqual(action, 'water-point-definitions')
+        if (params.pointIds !== String(point.PointId)) return { source: { complete: true }, rows: [] }
         assert.equal(action, 'water-raw-history')
         const rows = ['2025-06-14 14:35:00', '2025-06-15 14:35:00'].map((ValueTime,i) =>
           ({ PointId: point.PointId, ValueTime, ValueValid: 1, Value: 1000 - i*0.5 }))
@@ -60,7 +68,12 @@ function fixture() {
       },
     }) } },
   }
-  const run = (input: RoofWarningArgs, settings = config) => tool.execute(ctx, settings, tool.validate(input), exec)
+  const run = async (input: RoofWarningArgs, settings = config) => {
+    const result = await tool.execute(ctx, settings, tool.validate(input), exec)
+    // 与 DSH 工具管线一致：结果、正文和元数据都必须能无损 JSON 往返。
+    for (const value of [result, tool.render({}, result), tool.presentationMeta(input, result)]) assertLossless(value)
+    return result
+  }
   return { run, ctx, store, calls, saved, revoked, controller, exec }
 }
 
@@ -79,7 +92,7 @@ test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，�
   assert.equal(result.status,'部分完成')
   assert.equal(result.static?.indicators.length,3)
   assert.equal(result.dynamic?.length,6)
-  assert.equal(result.monitoringSource?.requests.length,2)
+  assert.ok(!result.monitoringSource?.apis.includes('/Monitor/MPoint/GetPointInfo'))
   assert.equal(result.dynamic?.find(i => i.metric === 'borehole')?.value,0.5)
   assert.equal(result.static && 'mapData' in result.static,false)
   assert.equal(result.comprehensive?.method,'emergency')
@@ -136,9 +149,9 @@ test('仅动态只用选孔所需空间资料，Z6 成果保留，同一任务�
   assert.ok(result.spatialSources?.some(i => i.file.includes('水文监测点坐标')))
   assert.ok(result.spatialSources?.every(i => !i.file.includes('煤厚') && !i.file.includes('单位涌水量')))
   assert.equal(result.status,'部分完成')
-  assert.equal(result.monitoringSource?.requests.length,2)
+  assert.ok(!result.monitoringSource?.apis.includes('/Monitor/MPoint/GetPointInfo'))
   assert.ok(result.monitoringSource?.requests.every(r => r.complete))
-  assert.match(result.answer,/Z6 监测孔/)
+  assert.match(result.answer,/64018101860205MN050226000004WaterLevel/)
   assert.match(result.answer,/无法评级/)
   f.exec.agent.session.seq++
   await f.run(input,settings)
