@@ -95,11 +95,15 @@ test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，�
   assert.ok(result.assessment.dynamicAssessment?.drainage)
   assert.ok(!result.assessment.sources.monitoringSources?.requests.some(request => request.path === '/Monitor/MPoint/GetPointInfo'))
   assert.equal(result.assessment.dynamicAssessment?.boreholeWaterLevel.waterLevelDropM,0.5)
-  assert.equal(result.assessment.staticAssessment && 'mapData' in result.assessment.staticAssessment,false)
-  assert.equal(result.assessment.comprehensiveAssessment?.method,'emergency')
-  if (result.assessment.comprehensiveAssessment?.method === 'emergency') assert.equal(result.assessment.comprehensiveAssessment.emergencyRule?.id,'R1')
+  assert.deepEqual(Object.keys(result.assessment.staticAssessment!).sort(), ['descriptions', 'partitionResults'])
+  const comprehensive = result.assessment.comprehensiveAssessment!
+  assert.equal(comprehensive.method,'emergency')
+  assert.equal(comprehensive.emergencyRuleId,'R1')
+  assert.equal(comprehensive.matrixResult,null)
+  assert.match(comprehensive.description,/静态危险性 5 级换算后的顶板预警达到红色/)
+  assert.equal(result.answer.split(comprehensive.description).length,2)
   assert.match(result.answer,/红色预警 · R1/)
-  assert.match(result.answer,/跳过乘积矩阵/)
+  assert.match(result.answer,/本次不再执行乘积矩阵计算/)
   assert.doesNotMatch(result.answer,/评分项|CSV|分析阶段状态|artifact|18415640|下载/)
   assert.deepEqual(tool.render({},result),[{ type:'text',text:result.answer }])
   assert.deepEqual(f.saved[0].value, result)
@@ -116,6 +120,11 @@ test('仅静态不接入平台，图件按应用、用户、会话校验，领�
   assert.equal(result.assessment.dynamicAssessment,null)
   assert.equal(result.assessment.comprehensiveAssessment,null)
   assert.equal(f.calls.length,0)
+  assert.doesNotMatch(result.answer,/工作面总?面积|分区面积|占工作面比例|m²/)
+  assert.doesNotMatch(result.answer,/工作面综合预警|综合预警依据/)
+  for (const description of Object.values(result.assessment.staticAssessment!.descriptions)) {
+    assert.ok(description && result.answer.includes(description))
+  }
   const id = result.roofMaps!
   for (const key of ['appId','sessionId','userId']) assert.equal(f.store.take({ ...owner, [key]:'other' }, id),undefined)
   assert.equal(f.store.take(owner,id)?.maps.length,3)
@@ -138,6 +147,9 @@ test('图件发布失败保留文字，60 秒后不能再领图', async t => {
   const result = await f.run({ workface, scope:'static' })
   assert.match(result.answer,/图件交付失败/)
   assert.doesNotMatch(result.answer,/private/)
+  assert.equal(result.roofMaps, null)
+  assert.deepEqual(Object.keys(result).sort(), ['answer', 'assessment', 'receipt', 'roofMaps', 'session'])
+  assert.deepEqual(f.saved.at(-1)?.value, result)
   assert.equal(result.assessment.staticAssessment?.partitionResults.waterRichness.grade,5)
 })
 
@@ -180,9 +192,10 @@ test('来源撤权剔除动态结果，保留独立静态成果，工具撤权�
   assert.equal(result.assessment.assessmentStatus,'部分完成')
   assert.equal(Object.keys(result.assessment.staticAssessment?.partitionResults ?? {}).length,3)
   assert.equal(result.assessment.sources.monitoringSources,null)
-  assert.doesNotMatch(JSON.stringify(result.assessment.dynamicAssessment),/Z6 监测孔|"waterLevelM":1000/)
-  assert.equal(result.assessment.dynamicAssessment?.sourceStatus, 'unauthorized')
-  assert.equal(result.assessment.dynamicAssessment?.boreholeWaterLevel.latestReading, null)
+  const dynamic = result.assessment.dynamicAssessment!
+  for (const indicator of Object.values(dynamic)) assert.match(indicator.unavailableReason!, /动态来源未获授权/)
+  assert.equal(dynamic.boreholeWaterLevel.waterLevelDropM, null)
+  assert.doesNotMatch(dynamic.boreholeWaterLevel.description ?? '', /参考水位为|最新水位为|平均水位为/)
   assert.match(result.assessment.comprehensiveAssessment?.missingIndicators.find(indicator => indicator.id === 'C4')?.unavailableReason ?? '', /未获授权/)
   assert.match(result.answer,/未获授权/)
   const revokedBeforeDelivery = fixture()
@@ -218,7 +231,9 @@ test('无原始资料时无法评估，默认按启动时刻执行完整评估',
   assert.equal(result.assessment.assessmentScope,'full')
   assert.equal(result.assessment.comprehensiveAssessment?.method, 'unavailable')
   assert.match(result.answer, /综合等级无法确定/)
+  assert.doesNotMatch(result.answer,/蓝色预警|\| 评分项 \|/)
   assert.match(result.answer,/动态指标均无法评估/)
+  assert.doesNotMatch(result.answer,/划分为|导水通道代表等级为/)
 })
 
 test('动态交付六个数值，基线不足仅影响水位等级，缺一个雨量窗口则部分完成', async t => {
@@ -268,10 +283,26 @@ test('动态交付六个数值，基线不足仅影响水位等级，缺一个�
       dynamic.inflow.increasePercent, dynamic.drainage.dailyDrainageM3, dynamic.boreholeWaterLevel.waterLevelDropM]
   }
   assert.deepEqual(dynamicAmounts(full), [18,36,72,0,1,0.5])
+  const result = full.assessment.dynamicAssessment!
+  const fields = ['description', 'pointCode', 'unavailableReason']
+  assert.deepEqual(Object.keys(result).sort(), ['boreholeWaterLevel', 'drainage', 'inflow', 'rainfall12h', 'rainfall3h', 'rainfall6h'])
+  for (const rainfall of [result.rainfall3h, result.rainfall6h, result.rainfall12h]) {
+    assert.deepEqual(Object.keys(rainfall).sort(), [...fields, 'cumulativeRainfallMm', 'rainfallCondition'].sort())
+  }
+  assert.deepEqual(Object.keys(result.inflow).sort(), [...fields, 'increasePercent', 'warningGrade'].sort())
+  assert.deepEqual(Object.keys(result.drainage).sort(), [...fields, 'dailyDrainageM3', 'warningGrade'].sort())
+  assert.deepEqual(Object.keys(result.boreholeWaterLevel).sort(), [...fields, 'boreholeId', 'waterLevelDropM', 'warningGrade'].sort())
   assert.equal(full.assessment.sources.monitoringSources?.requests.filter(r => r.action === 'water-hourly-history').length,1)
   assert.ok(full.assessment.sources.monitoringSources?.requests.some(request => request.action === 'water-point-realtime'))
-  assert.match(full.answer,/分钟雨强积分/)
-  assert.doesNotMatch(full.answer,/持续性需人工确认/)
+  const [table, analysis] = full.answer.split('#### 动态研判分析')
+  assert.match(table,/\| 指标 \| 测点 \| 代表值 \| 判定等级 \|/)
+  assert.equal(table.split('\n').filter(line => line.startsWith('|')).length,8)
+  assert.doesNotMatch(full.answer,/统计依据及缺项|分钟雨强积分|持续性需人工确认/)
+  for (const { description, unavailableReason } of Object.values(result)) {
+    assert.ok(description && analysis.includes(description))
+    assert.ok(!table.includes(description))
+    if (unavailableReason) assert.ok(analysis.includes(unavailableReason))
+  }
   assert.equal(full.assessment.dynamicAssessment?.boreholeWaterLevel.warningGrade,null)
   gap = true
   f.exec.callId = 'missing'
@@ -349,14 +380,21 @@ test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急�
   }
   const result = await f.run(args,{ ...settings,staticDataDir:files })
   assert.equal(result.assessment.comprehensiveAssessment?.method,'matrix')
-  if (result.assessment.comprehensiveAssessment?.method === 'matrix') {
-    assert.equal(result.assessment.comprehensiveAssessment.matrixResult?.comprehensiveRiskScore,8)
-    assert.equal(result.assessment.comprehensiveAssessment.warningGrade,3)
-    assert.equal(result.assessment.comprehensiveAssessment.matrixResult?.waterSourceIndex,.787)
-    assert.deepEqual(Object.keys(result.assessment.comprehensiveAssessment.matrixResult?.scores ?? {}),['C1','C3','C4','C5','C6'])
-    assert.equal(result.assessment.comprehensiveAssessment.matrixResult?.scores.C4.score,0)
-    assert.ok(result.assessment.comprehensiveAssessment.uncheckedRules.includes('R1'))
-  }
+  const comprehensive = result.assessment.comprehensiveAssessment!
+  assert.equal(comprehensive.emergencyRuleId,null)
+  assert.equal(comprehensive.warningGrade,3)
+  assert.deepEqual(comprehensive.matrixResult, {
+    scores:{ C1:1, C3:1, C4:0, C5:4, C6:4 }, waterSourceIndex:.787, waterSourceLevel:2, comprehensiveRiskScore:8,
+  })
+  assert.ok(comprehensive.uncheckedRules.includes('R1'))
+  assert.ok(result.answer.includes(comprehensive.description))
+  for (const row of [
+    '| C1 富水性 | 1 级 | 1 | S1 权重 0.067 |',
+    '| C3 静态危险性 | 1 级 | 1 | S1 权重 0.144 |',
+    '| C4 长观孔水位 | 未触发预警 | 0 | S1 权重 0.067 |',
+    '| C5 积水区距离 | 红色 | 4 | S1 权重 0.144 |',
+    '| C6 导水通道 | 5 级 | 4 | 通道档位 |',
+  ]) assert.ok(result.answer.includes(row),row)
   assert.match(result.answer,/橙色预警 · 乘积矩阵/)
   assert.match(result.answer,/C1 富水性/)
   assert.match(result.answer,/C6 导水通道/)
@@ -365,6 +403,7 @@ test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急�
   assert.doesNotMatch(await readFile(resolve('mines.yaml'), 'utf8'), /C2|水压|waterPressure/)
   assert.match(result.answer,/涌水量增幅/)
   assert.equal(result.assessment.waterloggedAreaAssessment?.distanceM,0)
+  assert.ok(result.answer.includes(result.assessment.waterloggedAreaAssessment!.description!))
   includeRain = true
   f.exec.callId = 'with-rain'
   const withRain = await f.run(args,{ ...settings,staticDataDir:files })
@@ -374,14 +413,14 @@ test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急�
   f.exec.callId = 'with-drainage'
   const withDrainage = await f.run(args,{ ...settings,staticDataDir:files })
   assert.equal(withDrainage.assessment.dynamicAssessment?.drainage.warningGrade,4)
-  assert.match(withDrainage.answer,/96390 m³.*红色.*实际采集时间 2025-06-15 14:35:00/)
+  assert.match(withDrainage.answer,/截至北京时间2025-06-15 14:35:00，当日累计排水量为 96390 m³。.*达到红色预警条件/)
   assert.deepEqual(withDrainage.assessment.comprehensiveAssessment,result.assessment.comprehensiveAssessment)
   inflowStatus = 1
   f.exec.callId = 'red-inflow'
   const redInflow = await f.run(args,{ ...settings,staticDataDir:files })
   assert.equal(redInflow.assessment.dynamicAssessment?.inflow.increasePercent,100)
   assert.equal(redInflow.assessment.comprehensiveAssessment?.method,'emergency')
-  if (redInflow.assessment.comprehensiveAssessment?.method === 'emergency') assert.equal(redInflow.assessment.comprehensiveAssessment.emergencyRule?.id,'R1')
+  assert.equal(redInflow.assessment.comprehensiveAssessment.emergencyRuleId,'R1')
   inflowStatus = 2
   f.exec.callId = 'invalid-inflow-hour'
   const missingInflow = await f.run(args,{ ...settings,staticDataDir:files })

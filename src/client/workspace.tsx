@@ -4,7 +4,9 @@ import { ResultPage } from './ResultPage.tsx'
 import { styles } from './styles.ts'
 import { readSnapshot, fetchWorkspaceResource, submitWorkspaceTaskAndWaitForReceipt } from './workspace-api.ts'
 import { SNAPSHOT_ID_PATTERN } from '../contracts.ts'
-import type { AssessmentSnapshot, MineOverview, WorkspaceTaskRequest, MonitoringSnapshot, WorkspaceTaskReceipt } from '../contracts.ts'
+import type {
+  AssessmentPageSnapshot, CurrentMonitoringSnapshot, HistoryMonitoringSnapshot, MineOverview, WorkspaceTaskRequest, WorkspaceTaskReceipt,
+} from '../contracts.ts'
 
 // 只记本标签页的结果引用。刷新或重新打开时必须重新走资源授权。
 function readSavedWorkspaceReference(session: string, key: string) {
@@ -27,9 +29,9 @@ function writeSavedWorkspaceReference(session: string, key: string, serializedVa
 
 function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
   const [mineOverview, setMineOverview] = useState<MineOverview>(),
-    [currentMonitoring, setCurrentMonitoring] = useState<MonitoringSnapshot>(),
-    [monitoringHistory, setMonitoringHistory] = useState<MonitoringSnapshot>()
-  const [assessmentSnapshot, setAssessmentSnapshot] = useState<{ snapshot: AssessmentSnapshot; receipt: WorkspaceTaskReceipt }>(),
+    [currentMonitoring, setCurrentMonitoring] = useState<CurrentMonitoringSnapshot>(),
+    [monitoringHistory, setMonitoringHistory] = useState<HistoryMonitoringSnapshot>()
+  const [assessmentSnapshot, setAssessmentSnapshot] = useState<{ snapshot: AssessmentPageSnapshot; receipt: WorkspaceTaskReceipt }>(),
     [isResultPageVisible, setResultPageVisible] = useState(false)
   const [overviewError, setOverviewError] = useState('')
   const [taskStatus, setTaskStatus] = useState(''),
@@ -85,7 +87,7 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
           if ('assessment' in workspaceSnapshot) {
             setAssessmentSnapshot({ snapshot: workspaceSnapshot, receipt })
             setResultPageVisible(readSavedWorkspaceReference(id, 'visible') === 'yes')
-          } else setCurrentMonitoring(workspaceSnapshot)
+          } else if (!('unit' in workspaceSnapshot)) setCurrentMonitoring(workspaceSnapshot)
         } catch {
           if (!abortController.signal.aborted && readSavedWorkspaceReference(id, key) === raw) {
             writeSavedWorkspaceReference(id, key, null)
@@ -146,8 +148,8 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
       if ('assessment' in workspaceSnapshot) {
         setAssessmentSnapshot({ snapshot: workspaceSnapshot, receipt })
         navigateToResultPage(true)
-      } else if (workspaceSnapshot.job.mode === 'current') setCurrentMonitoring(workspaceSnapshot)
-      else setMonitoringHistory(workspaceSnapshot)
+      } else if ('unit' in workspaceSnapshot) setMonitoringHistory(workspaceSnapshot)
+      else setCurrentMonitoring(workspaceSnapshot)
       if (job.mode !== 'history') writeSavedWorkspaceReference(id, job.mode, JSON.stringify(receipt))
     } catch (error) {
       if (!signal.aborted) setTaskError(error instanceof Error ? error.message : '执行失败，请检查会话。')
@@ -170,7 +172,7 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
             run={executeWorkspaceTask}
             error={taskError}
             last={
-              assessmentSnapshot && assessmentSnapshot.snapshot.assessment.workfaceCode === mineOverview.current ? () => void reopenAssessment() : undefined
+              assessmentSnapshot && assessmentSnapshot.snapshot.assessment.workfaceCode === mineOverview.selectedWorkfaceCode ? () => void reopenAssessment() : undefined
             }
           />
         ) : (
@@ -187,7 +189,7 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
           signal={workspaceLifetime.current.signal}
           back={() => {
             navigateToResultPage(false)
-            if (mineOverview?.current !== assessmentSnapshot.snapshot.job.workface) void loadWorkfaceOverview(assessmentSnapshot.snapshot.job.workface)
+            if (mineOverview?.selectedWorkfaceCode !== assessmentSnapshot.snapshot.job.workface) void loadWorkfaceOverview(assessmentSnapshot.snapshot.job.workface)
           }}
         />
       )}

@@ -14,14 +14,17 @@ const example = {
 test('矩阵按四项水源权重计算，保留原编号、通道换算和分级边界', () => {
   const result = assessComprehensive(example)
   assert.equal(result.method, 'matrix')
-  const matrix = result.matrixResult
-  assert.ok(matrix)
-  assert.equal(WATER_SOURCE_FORMULA,'S1 = 0.067×C1 + 0.144×C3 + 0.067×C4 + 0.144×C5')
-  assert.deepEqual(MATRIX_SCORE_IDS.map(id => [id,matrix.scores[id].score,matrix.scores[id].role]), [
-    ['C1',4,'S1 权重 0.067'], ['C3',3,'S1 权重 0.144'], ['C4',2,'S1 权重 0.067'],
-    ['C5',1,'S1 权重 0.144'], ['C6',4,'通道档位'],
+  assert.equal(result.emergencyRuleId, null)
+  assert.deepEqual(Object.keys(result).sort(), [
+    'description', 'emergencyRuleId', 'matrixResult', 'method', 'missingIndicators', 'monitoringComposite', 'uncheckedRules', 'warningGrade',
   ])
-  assert.deepEqual([matrix.waterSourceIndex,matrix.waterSourceLevel,matrix.channelLevel,matrix.comprehensiveRiskScore,result.warningGrade], [.978,2,4,8,3])
+  const matrix = result.matrixResult
+  assert.equal(WATER_SOURCE_FORMULA,'S1 = 0.067×C1 + 0.144×C3 + 0.067×C4 + 0.144×C5')
+  assert.deepEqual(matrix, {
+    scores: { C1:4, C3:3, C4:2, C5:1, C6:4 }, waterSourceIndex:.978, waterSourceLevel:2, comprehensiveRiskScore:8,
+  })
+  assert.equal(result.warningGrade,3)
+  assert.match(result.description,/S1 为 0\.978，水源危险性等级为 2 级。结合导水通道等级 4 级，得到综合风险评分 8 分，.*综合预警等级为橙色/)
   assert.deepEqual([632,633,1054,1055,1476,1477].map(waterSourceLevelOf), [1,2,2,3,3,4])
   assert.deepEqual([1,4,5,8,9,12,13,16].map(matrixWarningGrade), [1,1,3,3,3,3,4,4])
   assert.deepEqual([0,29.999,30,59.999,60,89.999,90,119.999,120].map(distanceWarningGrade), [4,4,3,3,2,2,1,1,0])
@@ -30,7 +33,10 @@ test('矩阵按四项水源权重计算，保留原编号、通道换算和分�
 test('保留 0 分，评分缺项不补零，矩阵输入齐全且紧急条件缺项仍交付', () => {
   const zero = assessComprehensive({ ...example, C4: grade(0), C5: grade(0), inflow: { grade: null, increasePercent: null } })
   assert.equal(zero.method,'matrix')
-  if (zero.method === 'matrix') assert.equal(zero.matrixResult?.waterSourceIndex,.700)
+  assert.equal(zero.matrixResult?.waterSourceIndex,.700)
+  assert.equal(zero.matrixResult?.scores.C4,0)
+  assert.equal(zero.matrixResult?.scores.C5,0)
+  assert.deepEqual(zero.monitoringComposite,{ warningGrade: null, minimumWarningGrade: null })
   assert.ok(zero.missingIndicators.some(missing => missing.id === 'inflow'))
   assert.ok(zero.uncheckedRules.includes('R1'))
   for (const id of MATRIX_SCORE_IDS) {
@@ -38,27 +44,41 @@ test('保留 0 分，评分缺项不补零，矩阵输入齐全且紧急条件�
     assert.equal(missing.method,'unavailable')
     assert.deepEqual(missing.missingIndicators,[{ id, unavailableReason: '分项无法评级' }])
     assert.equal(missing.warningGrade, null)
+    assert.equal(missing.emergencyRuleId, null)
     assert.equal(missing.matrixResult, null)
+    assert.match(missing.description,/尚无充分依据确认紧急红色预警.*部分综合评分指标缺失.*综合预警等级无法确定/)
+    assert.doesNotMatch(missing.description,/未触发预警|无风险|蓝色|S1 为/)
   }
 })
 
 test('紧急规则按 R1、R2、R3 优先级，仅使用已确定的证据', () => {
   const r1 = assessComprehensive({ ...example, C4: grade(), C3: grade(5), C5: grade() })
-  assert.equal(r1.method,'emergency')
-  if (r1.method === 'emergency') assert.match(r1.emergencyRule?.triggeredRuleEvidence ?? '',/顶板红色/)
-  assert.equal(r1.matrixResult, null)
+  assert.match(r1.description,/静态危险性 5 级换算后的顶板预警达到红色/)
+  assert.doesNotMatch(r1.description,/监测复合预警达到红色|涌水量增幅为/)
   const r2 = assessComprehensive({ ...example, C5: grade(3), inflow: { grade:2, increasePercent:50 } })
-  assert.equal(r2.emergencyRule?.id,'R2')
+  assert.match(r2.description,/监测复合预警、积水区距离预警及顶板预警均达到橙色/)
   const r3 = assessComprehensive({ ...example, C4: grade(3), C3: grade(3), C5: grade(3), inflow: { grade: null, increasePercent: null } })
-  assert.equal(r3.emergencyRule?.id,'R3')
   assert.equal(r3.monitoringComposite.warningGrade,null)
   assert.equal(r3.monitoringComposite.minimumWarningGrade,3)
-  if (r3.method === 'emergency') assert.match(r3.emergencyRule?.triggeredRuleEvidence ?? '',/未确定，至少橙色/)
+  assert.match(r3.description,/监测复合等级未确定，至少为橙色，积水区距离预警达到橙色/)
+  assert.doesNotMatch(r3.description,/监测复合预警达到橙色|顶板预警达到橙色/)
+  for (const [id, result] of [['R1', r1], ['R2', r2], ['R3', r3]] as const) {
+    assert.deepEqual([result.method, result.emergencyRuleId, result.warningGrade, result.matrixResult], ['emergency', id, 4, null])
+    assert.match(result.description, new RegExp(`满足紧急预警规则 ${id}，.*综合预警等级为红色。.*不再执行乘积矩阵计算`))
+    assert.equal('emergencyRule' in result, false)
+  }
   const roofOnly = assessComprehensive({ ...example, C4: grade(3), inflow: { grade: null, increasePercent: null } })
   assert.equal(roofOnly.method,'matrix')
   assert.ok(roofOnly.uncheckedRules.includes('R3'))
+  const confirmedRoof = assessComprehensive({ ...example, C4: grade(3) })
+  assert.equal(confirmedRoof.emergencyRuleId,'R3')
+  assert.match(confirmedRoof.description,/监测复合预警达到橙色，顶板预警达到橙色/)
+  assert.doesNotMatch(confirmedRoof.description,/积水区距离预警达到/)
+  const bothBranches = assessComprehensive({ ...example, C4: grade(3), C5: grade(4) })
+  assert.equal(bothBranches.emergencyRuleId,'R3')
+  assert.match(bothBranches.description,/积水区距离预警达到红色，顶板预警达到橙色/)
   const red = assessComprehensive({ ...example, C4: grade(4), inflow: { grade: null, increasePercent: null } })
-  assert.equal(red.emergencyRule?.id,'R1')
+  assert.equal(red.emergencyRuleId,'R1')
   assert.equal(red.monitoringComposite.warningGrade,4)
 })
 
@@ -76,6 +96,6 @@ test('两黄升橙、两橙判红，缺一项保留复合下限，涌水红色�
     { warningGrade:null, minimumWarningGrade:2 })
   assert.equal(assessComprehensive({ ...example,C4:grade(1) }).monitoringComposite.warningGrade,0)
   const acute = assessComprehensive({ ...example, C4: grade(), inflow: { grade:4, increasePercent:100 } })
-  assert.equal(acute.emergencyRule?.id,'R1')
-  if (acute.method === 'emergency') assert.match(acute.emergencyRule?.triggeredRuleEvidence ?? '',/100%/)
+  assert.equal(acute.emergencyRuleId,'R1')
+  assert.match(acute.description,/监测复合预警达到红色、涌水量增幅为 100%，达到红色预警条件/)
 })

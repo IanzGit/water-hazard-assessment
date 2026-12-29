@@ -213,10 +213,10 @@ export async function loadMineOverview(context: MineDataContext, workfaceCode: s
       if (polyline.length >= 2 && polyline.every(point => point !== undefined)) workfaceBoundaries[code] = polyline
     }
   }
-  const waterloggedBoundaries: Record<string, XY[]> = Object.create(null)
+  const waterloggedAreaBoundaries: Record<string, XY[]> = Object.create(null)
   for (const [areaId, boundaryRows] of groupBoundaryRows(waterloggedAreaRows, '积水区编号')) {
     try {
-      waterloggedBoundaries[areaId] = parseWaterloggedBoundary(areaId, boundaryRows)
+      waterloggedAreaBoundaries[areaId] = parseWaterloggedBoundary(areaId, boundaryRows)
     } catch (error) {
       warnings.push(spatialIssue(error, signal))
     }
@@ -225,7 +225,6 @@ export async function loadMineOverview(context: MineDataContext, workfaceCode: s
     code: row.fields.平台点号, // 用于关联平台读数的台账编码。
     name: row.fields.平台测点名称 || row.fields.平台点号, // 页面显示名称，缺失时用点号。
     kind: row.fields.定义类型, // 台账中的测点类别。
-    unit: row.fields.单位, // 台账记录的计量单位。
     xy: readDisplayCoordinates(row), // 图上标注位置，缺少可用坐标时省略。
   }))
   const primaryMonitoringStations = [
@@ -236,33 +235,42 @@ export async function loadMineOverview(context: MineDataContext, workfaceCode: s
     return typeof code === 'string' && monitoringStations.some(station => station.code === code)
       ? [{ name: String(name), code }] : []
   })
+  const boreholeMarkers = boreholeRows.flatMap(row => {
+    const coordinates = readDisplayCoordinates(row)
+    return coordinates ? [{ name: row.fields.编号, xy: coordinates }] : []
+  })
+  const coalThicknessSamples = thicknessRows.flatMap(row => {
+    const positionColumn = row.fields['回采进尺(m)'] ? '回采进尺(m)' : '位置横坐标Y'
+    let positionM: number
+    try {
+      positionM = parseCsvNumber(row, positionColumn)
+    } catch {
+      return [] // 位置无法确认时无法定位该样点。
+    }
+    let thicknessM: number | null
+    try {
+      thicknessM = parseCsvNumber(row, '煤厚/采高(m)')
+    } catch {
+      thicknessM = null // 保留位置处的缺项，曲线在缺项处断开。
+    }
+    return [{ positionM, thicknessM }]
+  }).sort((first, second) => first.positionM - second.positionM)
+
   return {
-    name: mine.name, // 工作台展示的矿井名称。
-    revision: mine.revision, // 生成本次概览所用的矿井配置版本。
-    registered: registeredWorkfaceCodes, // 可选的已登记工作面编号。
-    current: selectedWorkfaceCode, // 当前选中的工作面编号。
+    mineName: mine.name, // 工作台展示的矿井名称。
+    selectedWorkfaceCode, // 当前选中的工作面编号。
+    registeredWorkfaceCodes, // 已登记研判参数的工作面编号。
+    workfacesWithInvalidBoundaries: [...workfacesWithInvalidBoundaries], // 边界未通过校验的工作面，不可发起研判。
     aquifer: String(selectedWorkface?.aquifer ?? ''), // 当前工作面的保护对象名称。
     warnings, // 图层和静态资料读取或校验异常，供概览提示。
-    unverified: [...workfacesWithInvalidBoundaries], // 边界未通过校验的工作面编号。
-    counts: {
-      mine: mineBoundary.length, // 井田轮廓顶点数。
-      faces: Object.keys(workfaceBoundaries).length, // 有可展示边界的工作面数。
-      areas: Object.keys(waterloggedBoundaries).length, // 有可展示边界的积水区数。
-      stations: monitoringStations.length, // 监测站台账数。
-      holes: boreholeRows.length, // 钻孔资料行数。
-      coal: thicknessRows.length, // 当前工作面的煤厚资料行数。
-    },
-    mine: mineBoundary, // 工作台地图所用的井田边界。
-    faces: workfaceBoundaries, // 按编号组织的工作面边界。
-    areas: waterloggedBoundaries, // 按编号组织的积水区边界。
-    stations: monitoringStations, // 带台账信息的监测测点。
-    focus: primaryMonitoringStations, // 已能匹配台账的重点测点名称和编码。
-    coal: thicknessRows.map(row => row.fields), // 当前工作面的煤厚明细。
-    holes: boreholeRows.flatMap(row => {
-      const coordinates = readDisplayCoordinates(row)
-      // 只交付可定位钻孔的编号和坐标，供地图标注。
-      return coordinates ? [{ name: row.fields.编号, xy: coordinates }] : []
-    }),
+    mineBoundary, // 工作台地图所用的井田边界。
+    workfaceBoundaries, // 按编号组织的可展示工作面轮廓，含待核实折线。
+    waterloggedAreaBoundaries, // 按编号组织的可展示积水区边界。
+    boreholeMarkers, // 有效坐标的钻孔标记。
+    boreholeCount: boreholeRows.length, // 原始资料行数，包含没有有效地图坐标的钻孔。
+    monitoringStations, // 用于地图和监测台账的测点资料。
+    primaryMonitoringStations, // 已能匹配台账的重点测点名称和编码。
+    coalThicknessSamples, // 煤厚曲线样点，位置优先用进尺，未提供时用东向坐标。
   }
 }
 

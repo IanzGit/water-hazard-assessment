@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Icon, MineMap } from './visuals.tsx'
 import { fetchWorkspaceResource } from './workspace-api.ts'
-import type { MineOverview, WorkspaceTaskRequest, StaticDataTable, MonitoringSnapshot, MonitoringReading, StaticDataRow, MonitoringStation } from '../contracts.ts'
+import type {
+  MineOverview, WorkspaceTaskRequest, StaticDataTable, CurrentMonitoringSnapshot, HistoryMonitoringSnapshot,
+  CurrentMonitoringReading, StaticDataRow, MonitoringStation,
+} from '../contracts.ts'
 
 const STATIC_DATA_LABELS = {
-  coal: '回采进尺与煤厚',
+  coal: '煤厚明细',
   mine: '井田边界',
   faces: '工作面边界',
   holes: '单位涌水量钻孔',
@@ -16,29 +19,30 @@ const DAY_MS = 24 * 3_600_000
 const formatBeijingInputTime = (epochMs: number) => new Date(epochMs + BEIJING_OFFSET_MS).toISOString().slice(0, 19)
 type Drawer = { table: StaticDataTable } | { points: MonitoringStation[] } | { point: MonitoringStation }
 type Actions = { busy: string; run: (job: WorkspaceTaskRequest) => void }
-function StaticDetail({ table, session, mineOverview }: { table: StaticDataTable; session: string; mineOverview: MineOverview }) {
+function StaticDetail({ table, session, workfaceCode }: { table: StaticDataTable; session: string; workfaceCode: string }) {
   const [tableRows, setTableRows] = useState<StaticDataRow[]>(),
     [tableError, setTableError] = useState('')
   useEffect(() => {
     const abortController = new AbortController()
     setTableRows(undefined)
     setTableError('')
-    fetchWorkspaceResource<{ rows: StaticDataRow[] }>(session, 'static', abortController.signal, { table, workface: mineOverview.current })
+    fetchWorkspaceResource<{ rows: StaticDataRow[] }>(session, 'static', abortController.signal, { table, workface: workfaceCode })
       .then(({ rows }) => { if (!abortController.signal.aborted) setTableRows(rows) })
       .catch((e) => {
         if (!abortController.signal.aborted) setTableError(e.message)
       })
     return () => abortController.abort()
-  }, [table, session, mineOverview.current])
+  }, [table, session, workfaceCode])
   return tableRows ? <StaticDataRows rows={tableRows} /> : <p>{tableError || '正在读取资料…'}</p>
 }
 
-function StationHistory({ point, historySnapshot, run, busy }: { point: MonitoringStation; historySnapshot?: MonitoringSnapshot } & Actions) {
+function StationHistory({ point, historySnapshot, run, busy }: { point: MonitoringStation; historySnapshot?: HistoryMonitoringSnapshot } & Actions) {
   const [presetDays, setPresetDays] = useState(1),
     [isHourly, setHourly] = useState(false)
   const [start, setStart] = useState(() => formatBeijingInputTime(Date.now() - DAY_MS).slice(0, 16)),
     [end, setEnd] = useState(() => formatBeijingInputTime(Date.now()).slice(0, 16))
-  const loadedQuery = historySnapshot?.job.mode === 'history' && historySnapshot.job.code === point.code ? historySnapshot.job : null
+  const loadedQuery = historySnapshot?.job.code === point.code ? historySnapshot.job : null
+  const readingColumn = historySnapshot?.unit ? `读数（${historySnapshot.unit}）` : '读数'
   const canQueryHistory =
     presetDays ||
     (start &&
@@ -113,14 +117,13 @@ function StationHistory({ point, historySnapshot, run, busy }: { point: Monitori
               t: Date.parse(r.time.replace(' ', 'T') + '+08:00'),
               v: r.status === '有效' ? r.value : null,
             }))}
-            unit={historySnapshot.unit ?? ''}
+            unit={historySnapshot.unit}
           />
           <StaticDataRows
             key={loadedQuery.start + loadedQuery.end + loadedQuery.interval}
             rows={historySnapshot.readings.map((r) => ({
               时间: r.time,
-              读数: String(r.value ?? '—'),
-              单位: r.unit,
+              [readingColumn]: String(r.value ?? '—'),
               状态: r.status,
             }))}
           />
@@ -138,7 +141,7 @@ function StationList({
   open,
 }: {
   points: MonitoringStation[]
-  values: Map<string, MonitoringReading>
+  values: Map<string, CurrentMonitoringReading>
   open: (p: MonitoringStation) => void
 }) {
   const [kind, filter] = useState('')
@@ -178,8 +181,8 @@ type Props = Actions & {
   session: string
   mineOverview: MineOverview
   select: (id: string) => void
-  current?: MonitoringSnapshot
-  history?: MonitoringSnapshot
+  current?: CurrentMonitoringSnapshot
+  history?: HistoryMonitoringSnapshot
   error: string
   last?: () => void
 }
@@ -190,23 +193,24 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
     if (panel && !dialog.current?.open) dialog.current?.showModal()
   }, [panel])
   const values = new Map(current?.readings.map((r) => [r.code, r]))
-  const { current: selectedWorkfaceCode, registered: registeredWorkfaceCodes,
-    unverified: workfacesWithInvalidBoundaries, focus: primaryMonitoringStations } = mineOverview
+  const { selectedWorkfaceCode, registeredWorkfaceCodes, workfacesWithInvalidBoundaries, workfaceBoundaries,
+    monitoringStations, primaryMonitoringStations, coalThicknessSamples } = mineOverview
   const canAssessSelectedWorkface = registeredWorkfaceCodes.includes(selectedWorkfaceCode) &&
-    !workfacesWithInvalidBoundaries.includes(selectedWorkfaceCode) && Boolean(mineOverview.faces[selectedWorkfaceCode])
-  const samples = mineOverview.coal
-    .map((r) => ({
-      t: Number(r['回采进尺(m)'] || r.位置横坐标Y),
-      v: r['煤厚/采高(m)'] ? Number(r['煤厚/采高(m)']) : null,
-    }))
-    .filter((p) => Number.isFinite(p.t))
-    .sort((a, b) => a.t - b.t)
+    !workfacesWithInvalidBoundaries.includes(selectedWorkfaceCode) && Boolean(workfaceBoundaries[selectedWorkfaceCode])
+  const workfaceCodesWithBoundaries = Object.keys(workfaceBoundaries)
+  const staticTableCounts = {
+    mine: mineOverview.mineBoundary.length,
+    faces: workfaceCodesWithBoundaries.length,
+    holes: mineOverview.boreholeCount,
+    areas: Object.keys(mineOverview.waterloggedAreaBoundaries).length,
+    stations: monitoringStations.length,
+  }
   const taskNotice = busy || error
   return (
     <>
       <header>
         <div>
-          <h2>{mineOverview.name}水害研判</h2>
+          <h2>{mineOverview.mineName}水害研判</h2>
         </div>
         <div className="row actions">
           {last && (
@@ -220,7 +224,7 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
             value={selectedWorkfaceCode}
             onChange={(e) => select(e.target.value)}
           >
-            {[...new Set([...registeredWorkfaceCodes, ...Object.keys(mineOverview.faces)])].map((id) => (
+            {[...new Set([...registeredWorkfaceCodes, ...workfaceCodesWithBoundaries])].map((id) => (
               <option key={id} value={id}>
                 {id}
                 {workfacesWithInvalidBoundaries.includes(id) ? '（边界待核实）' : registeredWorkfaceCodes.includes(id) ? '' : '（仅边界）'}
@@ -238,7 +242,7 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
       </header>
       <div className="hint">
         {workfacesWithInvalidBoundaries.includes(selectedWorkfaceCode)
-          ? mineOverview.faces[selectedWorkfaceCode] ? '边界未通过校验，仅显示原始折线。' : '缺少有效工作面边界，无法开始研判。'
+          ? workfaceBoundaries[selectedWorkfaceCode] ? '边界未通过校验，仅显示原始折线。' : '缺少有效工作面边界，无法开始研判。'
           : !canAssessSelectedWorkface
             ? '仅有边界资料，暂未登记研判参数。'
             : mineOverview.aquifer
@@ -259,21 +263,21 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
           </h3>
           <button className="coal" onClick={() => open({ table: 'coal' })}>
             <strong>{selectedWorkfaceCode} · 煤厚</strong>
-            <small>{samples.length} 个样点　查看明细 ›</small>
-            <MonitoringTrend samples={samples} unit="m" mini />
+            <small>{coalThicknessSamples.length} 个样点　查看明细 ›</small>
+            <MonitoringTrend samples={coalThicknessSamples.map(({ positionM, thicknessM }) => ({ t: positionM, v: thicknessM }))} unit="m" mini />
           </button>
           {(['mine', 'faces', 'holes', 'areas', 'stations'] as const).map((t, i) => (
             <button key={t} className="item" onClick={() => open({ table: t })}>
               <span>{STATIC_DATA_LABELS[t]}</span>
               <small>
-                {mineOverview.counts[t]} {['点', '面', '孔', '处', '条'][i]}
+                {staticTableCounts[t]} {['点', '面', '孔', '处', '条'][i]}
               </small>
               <Icon name="next" size={14} />
             </button>
           ))}
         </section>
         <MineMap
-          catalog={mineOverview}
+          mineOverview={mineOverview}
           select={(id) => {
             if (!busy) select(id)
           }}
@@ -292,7 +296,7 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
           </div>
           <small>{current ? '查询于 ' + current.fetchedAt : '尚未获取 · 点击刷新读取当前值'}</small>
           {primaryMonitoringStations.map((primaryStation, stationIndex) => {
-            const station = mineOverview.stations.find(candidate => candidate.code === primaryStation.code)
+            const station = monitoringStations.find(candidate => candidate.code === primaryStation.code)
             if (!station) return null
             const reading = values.get(station.code)
             return (
@@ -311,8 +315,8 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
               </button>
             )
           })}
-          <button className="all" onClick={() => open({ points: mineOverview.stations })}>
-            全部测点（{mineOverview.stations.length}）<Icon name="arrow" />
+          <button className="all" onClick={() => open({ points: monitoringStations })}>
+            全部测点（{monitoringStations.length}）<Icon name="arrow" />
           </button>
         </section>
       </div>
@@ -340,7 +344,7 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
               </p>
             )}
             {'table' in panel ? (
-              <StaticDetail session={session} table={panel.table} mineOverview={mineOverview} />
+              <StaticDetail session={session} table={panel.table} workfaceCode={selectedWorkfaceCode} />
             ) : 'points' in panel ? (
               <StationList points={panel.points} values={values} open={(point) => open({ point })} />
             ) : (
@@ -366,16 +370,16 @@ function StaticDataRows({ rows }: { rows: StaticDataRow[] }) {
         <table>
           <thead>
             <tr>
-              {cols.map((mineOverview) => (
-                <th key={mineOverview}>{mineOverview}</th>
+              {cols.map((column) => (
+                <th key={column}>{column}</th>
               ))}
             </tr>
           </thead>
           <tbody>
             {rows.slice(start, start + 25).map((row, i) => (
               <tr key={i}>
-                {cols.map((mineOverview) => (
-                  <td key={mineOverview}>{row[mineOverview] || '—'}</td>
+                {cols.map((column) => (
+                  <td key={column}>{row[column] || '—'}</td>
                 ))}
               </tr>
             ))}

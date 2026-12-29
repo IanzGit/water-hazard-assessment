@@ -1,10 +1,12 @@
-import { MATRIX_SCORE_IDS, type ScoreId, type Rule, type MonitoringComposite, type ComprehensiveAssessmentResult } from '../../contracts.ts'
+import {
+  MATRIX_SCORE_IDS, WARNING_NAMES, WATER_SOURCE_WEIGHTS_THOUSANDTHS,
+  type ScoreId, type Rule, type MonitoringComposite, type ComprehensiveAssessmentResult,
+} from '../../contracts.ts'
 
 type AssessmentInput = { grade: number | null; unavailableReason?: string | null }
 type ComprehensiveAssessmentInputs = Record<ScoreId, AssessmentInput> & { inflow: AssessmentInput & { increasePercent: number | null } }
 type RuleCheck = boolean | undefined
 
-const WATER_SOURCE_WEIGHTS_THOUSANDTHS = { C1: 67, C3: 144, C4: 67, C5: 144 } as const
 export function distanceWarningGrade(distanceM: number): number {
   return [120, 90, 60, 30].filter(limit => distanceM < limit).length
 }
@@ -41,55 +43,34 @@ export function assessComprehensive(inputs: ComprehensiveAssessmentInputs): Comp
   const boreholeGrade = inputs.C4.grade
   const distanceWarningLevel = inputs.C5.grade
   const channelLevel = staticScore(inputs.C6.grade)
-  const monitoringComposite = assessMonitoringComposite(inputs)
+  const { warningGrade: compositeWarningGrade, minimumWarningGrade: compositeMinimumGrade } = assessMonitoringComposite(inputs)
 
   const isInflowRed = matches(inputs.inflow.grade, isRed)
-  const isCompositeRed = matches(monitoringComposite.warningGrade, isRed)
+  const isCompositeRed = matches(compositeWarningGrade, isRed)
   const isRoofRed = matches(roofWarningGrade, isRed)
-  const isCompositeOrange = matches(monitoringComposite.warningGrade, isOrange)
+  const isCompositeOrange = matches(compositeWarningGrade, isOrange)
   const isDistanceAtLeastOrange = matches(distanceWarningLevel, atLeastOrange)
   const isRoofAtLeastOrange = matches(roofWarningGrade, atLeastOrange)
-  const isR3DistanceTriggered = all(monitoringComposite.minimumWarningGrade === 3 ? true : isCompositeOrange, isDistanceAtLeastOrange)
+  const isR3DistanceTriggered = all(compositeMinimumGrade === 3 ? true : isCompositeOrange, isDistanceAtLeastOrange)
   const isR3RoofTriggered = all(isCompositeOrange, isRoofAtLeastOrange)
-  const r1Evidence = [
-    isCompositeRed && '监测复合预警确定为红色',
-    isRoofRed && '静态危险性换算为顶板红色',
-    isInflowRed && (inputs.inflow.increasePercent === null ? '涌水量增幅达到 100%' :
-      `涌水量增幅 ${inputs.inflow.increasePercent}%（触发阈值 100%）`),
-  ].filter(Boolean).join('、')
-  const checks: { rule: Rule; triggered: RuleCheck; triggeredRuleEvidence: string }[] = [
-    { rule: 'R1', triggered: any(isCompositeRed, isRoofRed, isInflowRed), triggeredRuleEvidence: r1Evidence },
-    { rule: 'R2', triggered: all(isCompositeOrange, matches(distanceWarningLevel, isOrange), matches(roofWarningGrade, isOrange)),
-      triggeredRuleEvidence: '监测复合、积水区距离和顶板预警均为橙色' },
-    { rule: 'R3', triggered: any(isR3DistanceTriggered, isR3RoofTriggered),
-      triggeredRuleEvidence: [
-        isR3DistanceTriggered && `监测复合预警${monitoringComposite.minimumWarningGrade === 3 ? '未确定，至少橙色' : '为橙色'}，积水区距离为${distanceWarningLevel === 3 ? '橙色' : '红色'}`,
-        isR3RoofTriggered && `监测复合预警为橙色，顶板预警为${roofWarningGrade === 3 ? '橙色' : '红色'}`,
-      ].filter(Boolean).join('。') },
+  const checks: { rule: Rule; triggered: RuleCheck }[] = [
+    { rule: 'R1', triggered: any(isCompositeRed, isRoofRed, isInflowRed) },
+    { rule: 'R2', triggered: all(isCompositeOrange, matches(distanceWarningLevel, isOrange), matches(roofWarningGrade, isOrange)) },
+    { rule: 'R3', triggered: any(isR3DistanceTriggered, isR3RoofTriggered) },
   ]
-  const triggeredRule = checks.find(check => check.triggered === true)
-  // 记录首个命中规则的编号和触发依据，供正文与报告说明判定路径。
-  const emergencyRule = triggeredRule ? { id: triggeredRule.rule, triggeredRuleEvidence: triggeredRule.triggeredRuleEvidence } : null
+  const emergencyRuleId = checks.find(check => check.triggered === true)?.rule ?? null
 
   let matrixResult: ComprehensiveAssessmentResult['matrixResult'] = null
-  if (!emergencyRule && richnessScore !== null && roofWarningGrade !== null && boreholeGrade !== null &&
+  if (emergencyRuleId === null && richnessScore !== null && roofWarningGrade !== null && boreholeGrade !== null &&
       distanceWarningLevel !== null && channelLevel !== null) {
     const weights = WATER_SOURCE_WEIGHTS_THOUSANDTHS
     const scoreThousandths = richnessScore * weights.C1 + roofWarningGrade * weights.C3 +
       boreholeGrade * weights.C4 + distanceWarningLevel * weights.C5
     const waterSourceLevel = waterSourceLevelOf(scoreThousandths)
     matrixResult = {
-      // 每项保留原始等级、进入模型的评分及评分用途，供报告逐项复核。
-      scores: {
-        C1: { originalGrade: inputs.C1.grade!, score: richnessScore, role: 'S1 权重 ' + (weights.C1 / 1000).toFixed(3) },
-        C3: { originalGrade: inputs.C3.grade!, score: roofWarningGrade, role: 'S1 权重 ' + (weights.C3 / 1000).toFixed(3) },
-        C4: { originalGrade: boreholeGrade, score: boreholeGrade, role: 'S1 权重 ' + (weights.C4 / 1000).toFixed(3) },
-        C5: { originalGrade: distanceWarningLevel, score: distanceWarningLevel, role: 'S1 权重 ' + (weights.C5 / 1000).toFixed(3) },
-        C6: { originalGrade: inputs.C6.grade!, score: channelLevel, role: '通道档位' },
-      },
+      scores: { C1: richnessScore, C3: roofWarningGrade, C4: boreholeGrade, C5: distanceWarningLevel, C6: channelLevel },
       waterSourceIndex: scoreThousandths / 1000, // S1 水源危险性指数，换算为实际权重对应的小数值。
       waterSourceLevel, // S1 所在的水源档位。
-      channelLevel, // C6 换算得到的导水通道档位。
       comprehensiveRiskScore: waterSourceLevel * channelLevel, // 查综合预警等级表所用的乘积分数。
     }
   }
@@ -98,20 +79,52 @@ export function assessComprehensive(inputs: ComprehensiveAssessmentInputs): Comp
     .filter(id => inputs[id].grade === null)
     .map(id => ({ id, unavailableReason: inputs[id].unavailableReason ?? '缺少有效等级' }))
   const uncheckedRules = checks.filter(check => check.triggered === undefined).map(check => check.rule)
-  const method = emergencyRule ? 'emergency' : matrixResult ? 'matrix' : 'unavailable'
-  const warningGrade = emergencyRule ? 4 : matrixResult ? matrixWarningGrade(matrixResult.comprehensiveRiskScore) : null
-  const description = emergencyRule
-    ? emergencyRule.triggeredRuleEvidence + '。已满足紧急规则，跳过乘积矩阵。'
-    : matrixResult
-      ? `水源危险性指数 S1 = ${matrixResult.waterSourceIndex.toFixed(3)}，对应 ${matrixResult.waterSourceLevel} 级。通道为 ${matrixResult.channelLevel} 级，乘积 ${matrixResult.comprehensiveRiskScore} 分。`
-      : '综合等级无法确定。'
+  const method = emergencyRuleId ? 'emergency' : matrixResult ? 'matrix' : 'unavailable'
+  const warningGrade = emergencyRuleId ? 4 : matrixResult ? matrixWarningGrade(matrixResult.comprehensiveRiskScore) : null
+  const warningConclusion = warningGrade === null
+    ? '本次工作面顶板水害综合预警等级无法确定，需结合缺项数据进一步研判。'
+    : `判定该工作面顶板水害综合预警等级为${WARNING_NAMES[warningGrade]}。`
+  let description: string
+  if (emergencyRuleId) {
+    let evidence: string
+    if (emergencyRuleId === 'R1') {
+      const triggers = [
+        isCompositeRed && '监测复合预警达到红色',
+        isRoofRed && `静态危险性 ${inputs.C3.grade} 级换算后的顶板预警达到红色`,
+        isInflowRed && (inputs.inflow.increasePercent === null ? '涌水量增幅预警达到红色' :
+          `涌水量增幅为 ${inputs.inflow.increasePercent}%，达到红色预警条件`),
+      ].filter(Boolean).join('、')
+      evidence = `综合工作面顶板静态危险性及动态监测成果，${triggers}`
+    } else if (emergencyRuleId === 'R2') {
+      evidence = '监测复合预警、积水区距离预警及顶板预警均达到橙色'
+    } else {
+      const triggers = [
+        compositeMinimumGrade === 3 ? '监测复合等级未确定，至少为橙色' : '监测复合预警达到橙色',
+        isR3DistanceTriggered && `积水区距离预警达到${distanceWarningLevel === 3 ? '橙色' : '红色'}`,
+        isR3RoofTriggered && `顶板预警达到${roofWarningGrade === 3 ? '橙色' : '红色'}`,
+      ].filter(Boolean).join('，')
+      evidence = `结合监测复合预警、积水区距离及顶板危险性分析，${triggers}`
+    }
+    description = `${evidence}，满足紧急预警规则 ${emergencyRuleId}，${warningConclusion}本次不再执行乘积矩阵计算。`
+  } else if (matrixResult) {
+    const { waterSourceIndex, waterSourceLevel, scores, comprehensiveRiskScore } = matrixResult
+    description = '综合工作面富水性、静态危险性、长观孔水位及积水区距离四项指标，' +
+      `计算水源危险性指数 S1 为 ${waterSourceIndex.toFixed(3)}，水源危险性等级为 ${waterSourceLevel} 级。` +
+      `结合导水通道等级 ${scores.C6} 级，得到综合风险评分 ${comprehensiveRiskScore} 分，${warningConclusion}`
+  } else {
+    description = '根据当前已获得的静态分析及动态监测成果，尚无充分依据确认紧急红色预警，且部分综合评分指标缺失，' +
+      '无法完成乘积矩阵评估。' + warningConclusion
+  }
 
   return {
     method, // 紧急规则、乘积矩阵或无法判定，供正文和报告选择对应内容。
     warningGrade, // 最终的工作面综合预警等级，两条路径均不能确定时为空。
-    monitoringComposite, // 监测复合等级或已确认的下限，是紧急规则的输入。
-    emergencyRule, // 命中的规则编号和证据，未命中时为空。
-    matrixResult, // 实际计算所得的评分与矩阵档位，未执行时为空。
+    monitoringComposite: {
+      warningGrade: compositeWarningGrade, // 长观孔水位与涌水增幅确定的监测复合等级。
+      minimumWarningGrade: compositeMinimumGrade, // 复合等级尚未确定时已有依据支持的下限。
+    },
+    emergencyRuleId, // 首个已确定命中的紧急规则编号，未确定触发时为空。
+    matrixResult, // 五项评分、水源指数及等级和综合风险分数，矩阵未执行时为空。
     missingIndicators, // 缺少有效等级的指标编号及原因。
     uncheckedRules, // 因输入缺项而无法完整核查的紧急规则编号。
     description, // 可直接展示的综合判定说明。

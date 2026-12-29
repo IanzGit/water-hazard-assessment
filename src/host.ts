@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { resourceAccess } from '@dsh-industry/analysis-runtime'
 import {
   ROOF_MAPS_ROUTE, WORKSPACE_ROUTE, ASSESSMENT_TOOL_NAME, MONITORING_TOOL_NAME, GEOLOGY_TOOL_NAME,
-  type RoofMapsDto, type WorkspaceTaskReceipt, type WorkspaceSnapshot,
+  type AssessmentPageSnapshot, type RoofMapsDto, type WorkspaceTaskReceipt, type WorkspaceSnapshot,
 } from './contracts.ts'
 import { loadMineDataContext, loadMineOverview, loadStaticDataTable, type RoofWarningSettings } from './services/roof-water-warning/mine-data.ts'
 
@@ -181,12 +181,20 @@ export function workspaceHandler(
         if (item.assessment.sources.monitoringSources) await checkTool(GEOLOGY_TOOL_NAME)
         // /maps 只交付快照中的独立图件，供工作台绘制和导出。
         if (match[3]) return sendJson(res, { maps: item.maps })
+        const { sources, ...assessment } = item.assessment
         return sendJson(res, {
           job: item.job, // 已授权快照对应的研判请求。
           session: item.session, // 归属根会话，页面据此校验回执。
-          assessment: item.assessment, // 聊天与报告共用的结构化研判结果。
+          assessment: {
+            ...assessment, // 同一次研判的业务结果。
+            sources: {
+              configurationRevision: sources.configurationRevision, // 报告展示的矿井配置版本。
+              spatialFileNames: sources.spatialFiles.map(({ file }) => file.split(/[\\/]/).pop() ?? file),
+              hasMonitoringSource: sources.monitoringSources !== null, // 报告标注监测来源是否可用。
+            },
+          },
           hasMaps: item.maps !== null, // 页面据此决定是否读取独立图件。
-        })
+        } satisfies Omit<AssessmentPageSnapshot, 'maps'> & { hasMaps: boolean })
       }
       if (!('readings' in item) || match[1] !== 'monitoring' || match[3]) throw Error()
       await checkTool(MONITORING_TOOL_NAME)
@@ -196,8 +204,9 @@ export function workspaceHandler(
       return sendJson(res, {
         job: item.job, // 整个快照对应的监测请求，跨页核对时使用。
         fetchedAt: item.fetchedAt, // 原查询执行时间，所有页共用。
-        unit: item.unit, // 单点历史查询使用的单位。
+        ...('unit' in item ? { unit: item.unit } : {}), // 仅单点历史交付快照级单位。
         total: item.readings.length, // 快照总条数，供页面确认分页完整。
+        offset, // 本页的起始偏移，供页面确认连续读取。
         readings: item.readings.slice(offset, offset + 2000), // 当前偏移处起最多 2000 条记录。
       })
     } catch {

@@ -1,5 +1,5 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises'
-import { STATIC_ZONE_DEFINITIONS, type XY, type Bounds, type GridLayout, type StaticMapKind,
+import { STATIC_ZONE_DEFINITIONS, WARNING_NAMES, type XY, type Bounds, type GridLayout, type StaticMapKind,
   type RoofMapDto, type RoofMapsDto, type StaticAssessmentResult, type BoreholeSelection,
   type WaterloggedAreaAssessment } from '../../contracts.ts'
 import { asRecord, parseCoordinates, parseCsvNumber, readWaterloggedBoundaries, validateUniqueValues,
@@ -17,7 +17,6 @@ export async function analyzeStaticWaterHazard(
   const registeredWorkface = mine.workfaces[workface]
   const { fractureMiningRatio, protectionFactor, spacingM, aquifer, richnessWeight, channelWeight } = registeredWorkface
   const { boundaries, csv } = spatial
-  const workfaceAreaM2 = boundaries.value ? calculatePolygonAreaM2(boundaries.value.faceBoundary) : null
   const hasValidHazardWeights = positive(richnessWeight) && positive(channelWeight) &&
     Math.abs(richnessWeight + channelWeight - 1) < 1e-12
 
@@ -104,15 +103,27 @@ export async function analyzeStaticWaterHazard(
   }
 
   const richnessSummary = summarizeZone('richness', richnessCells, richnessIssue)
-  const channelSummary = summarizeZone('channel', channelCells, channelIssue)
-  const hazardSummary = summarizeZone('hazard', hazardCells, hazardIssue)
+  const richnessGrade = richnessSummary.grade
+  const richnessDescription = richnessGrade === null ? null
+    : `基于${workface}工作面开采前的钻孔单位涌水量资料（疏放水前），绘制矿井富水性分区图并标定工作面位置。` +
+      `经分析，该工作面整体富水性为${richnessGrade}级，划分为${STATIC_ZONE_DEFINITIONS.richness.levels[richnessGrade - 1]}。` +
+      '钻孔控制范围外的预测属于空间外推。'
 
-  const richnessDescription = richnessIssue === null
-    ? `富水性采用 ${boreholeMarkers.length} 孔球状克里金插值，井田每轴 150 个节点。钻孔凸包外的预测属于空间外推。` : null
-  const channelDescription = channelIssue === null
-    ? `保护对象为${aquifer}，参考间距 ${spacingM} m，裂采比 ${fractureMiningRatio}，保护层系数 ${protectionFactor}。10 m 网格按局部煤厚试算采高，公式仅适用于 1～10 m。` : null
-  const hazardDescription = channelIssue === null && hasValidHazardWeights
-    ? `静态危险性指数 = ${richnessWeight} × 同点富水性等级 + ${channelWeight} × 导水通道等级。` : null
+  const channelSummary = summarizeZone('channel', channelCells, channelIssue)
+  const channelGrade = channelSummary.grade
+  const channelDescription = channelGrade === null ? null
+    : `根据${workface}工作面回采方向各位置的煤厚及水文地质资料，计算导水裂隙带发育高度和保护层余量，` +
+      `分析导水裂隙带与${aquifer}的潜在导通情况，绘制导水通道分区图。` +
+      `经分析，该工作面导水通道代表等级为${channelGrade}级（${STATIC_ZONE_DEFINITIONS.channel.levels[channelGrade - 1]}）。` +
+      '本次模型试算以完整工作面设计边界为范围，导水裂隙带高度公式适用于 1～10 m 采高。'
+
+  const hazardSummary = summarizeZone('hazard', hazardCells, hazardIssue)
+  const hazardGrade = hazardSummary.grade
+  const hazardDescription = hazardGrade === null ? null
+    : `面向${workface}工作面开采前及开采过程的顶板水害研判，以顶板“三图”法为理论基础，` +
+      '叠加富水性分区和导水裂隙带分区成果，形成静态危险性分区图。' +
+      `标定工作面位置后，判定该工作面整体静态危险性为${hazardGrade}级，划分为${STATIC_ZONE_DEFINITIONS.hazard.levels[hazardGrade - 1]}。`
+
   const richnessMap = drawPartition('richness', richnessCells, richnessGrid, null)
   const channelMap = drawPartition('channel', channelCells, workfaceGrid, coveredEastings)
   const hazardMap = drawPartition('hazard', hazardCells, workfaceGrid, coveredEastings)
@@ -128,31 +139,27 @@ export async function analyzeStaticWaterHazard(
   } : null
 
   return {
-    workfaceAreaM2, // 工作面设计边界内的总面积（m²），边界不可用时为空。
     partitionResults: {
       waterRichness: {
         specificCapacity: richnessSummary.areaWeightedMean, // 有效网格的面积加权单位涌水量（L/(s·m)）。
         grade: richnessSummary.grade, // 富水性代表等级，作为综合评估的 C1。
-        areaByGradeM2: richnessSummary.areaByGradeM2, // 工作面内各富水性分区面积，按 1～5 级排列。
         unavailableReason: richnessSummary.unavailableReason, // 富水性数据或分区计算的缺项原因。
       },
       waterConductingChannel: {
         protectionMarginM: channelSummary.areaWeightedMean, // 考虑导水裂隙带及所需保护层后的面积加权余量（m）。
         grade: channelSummary.grade, // 导水通道代表等级，作为综合评估的 C6。
-        areaByGradeM2: channelSummary.areaByGradeM2, // 工作面内各导水通道分区面积，按 1～5 级排列。
         unavailableReason: channelSummary.unavailableReason, // 煤厚、保护参数或计算范围等缺项原因。
       },
       staticHazard: {
         hazardIndex: hazardSummary.areaWeightedMean, // 同点富水性与导水通道加权所得指数的面积加权代表值。
         grade: hazardSummary.grade, // 静态危险性代表等级，作为综合评估的 C3。
-        areaByGradeM2: hazardSummary.areaByGradeM2, // 工作面内各静态危险性分区面积，按 1～5 级排列。
         unavailableReason: hazardSummary.unavailableReason, // 静态危险性所需分项或权重的缺项原因。
       },
     },
     descriptions: {
-      waterRichness: richnessDescription, // 插值样点、网格及空间外推说明。
-      waterConductingChannel: channelDescription, // 保护对象、试算参数及公式适用范围。
-      staticHazard: hazardDescription, // 同点分级结果和配置权重的组合依据。
+      waterRichness: richnessDescription, // 工作面整体富水性分区结论及空间外推说明。
+      waterConductingChannel: channelDescription, // 保护对象的潜在导通试算结论及适用范围。
+      staticHazard: hazardDescription, // 顶板“三图”法静态危险性分区结论。
     },
     mapData, // 供聊天与报告绘制的分区数据，没有可绘制图件时为空。
   }
@@ -232,12 +239,21 @@ export async function measureWaterloggedDistance(mine: MineConfig, spatial: Asse
     // 最短距离对应的积水区编号和距离保留给外层分级。
     return closest
   }) : null
+  const areaId = nearest?.value?.areaId ?? null
   const distanceM = nearest?.value?.distanceM ?? null
+  const warningGrade = distanceM === null ? null : distanceWarningGrade(distanceM)
+  const unavailableReason = boundaries.reason ?? nearest?.reason ?? null
+  const description = distanceM === null || warningGrade === null ? null
+    : `根据工作面完整设计范围与积水区的空间位置关系，确定最近积水区为${areaId}，` +
+      `最短平面距离为 ${distanceM.toFixed(2)} m${distanceM === 0 ? '（接触或重叠）' : ''}。` +
+      (warningGrade === 0 ? '依据积水区距离预警判据，当前距离未达到预警阈值。'
+        : `依据积水区距离预警判据，该分项达到${WARNING_NAMES[warningGrade]}预警条件。`)
   return {
-    areaId: nearest?.value?.areaId ?? null, // 最近积水区的登记编号，供报告定位。
+    areaId, // 最近积水区的登记编号，供报告定位。
     distanceM, // 两区域之间的平面最短距离（m），相交时为 0。
-    warningGrade: distanceM === null ? null : distanceWarningGrade(distanceM), // 距离预警等级，供综合评估 C5 使用。
-    unavailableReason: boundaries.reason ?? nearest?.reason ?? null, // 边界或距离计算的缺项原因。
+    warningGrade, // 距离预警等级，供综合评估 C5 使用。
+    unavailableReason, // 边界或距离计算的缺项原因。
+    description, // 会话与报告共用的最近积水区距离研判。
   }
 }
 
@@ -249,14 +265,12 @@ export function zoneGrade(kind: StaticMapKind, value: number): number {
 }
 
 export function summarizeZone(kind: StaticMapKind, cells: ZoneValue[], issue: string | null = null): {
-  areaWeightedMean: number | null; grade: number | null; areaByGradeM2: number[] | null; unavailableReason: string | null
+  areaWeightedMean: number | null; grade: number | null; unavailableReason: string | null
 } {
-  const areaByGradeM2 = [0, 0, 0, 0, 0]
   let covered = 0
   let mean = 0
   for (const { value, areaM2: area } of cells) {
     if (area <= 0) continue
-    areaByGradeM2[zoneGrade(kind, value) - 1] += area
     covered += area
     mean += (value - mean) * (area / covered)
   }
@@ -264,7 +278,6 @@ export function summarizeZone(kind: StaticMapKind, cells: ZoneValue[], issue: st
   return {
     areaWeightedMean: hasValidArea ? mean : null, // 仅按工作面内有效面积加权的原始指标值。
     grade: hasValidArea ? zoneGrade(kind, mean) : null, // 用代表值重新判级。
-    areaByGradeM2: hasValidArea ? areaByGradeM2 : null, // 先按网格分级，再按 1～5 级累加面积（m²）。
     unavailableReason: hasValidArea ? null : issue ?? '工作面内无有效计算面积', // 无法形成有效分区时的具体原因。
   }
 }

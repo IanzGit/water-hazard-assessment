@@ -54,34 +54,50 @@ export type MonitoringQuery =
   | { mode: 'history'; code: string; start: string; end: string; interval: 'raw' | 'hourly' }
 export type WorkspaceTaskRequest = MonitoringQuery | { mode: 'assessment'; workface: string }
 export type WorkspaceTaskReceipt = { id: string; session: string; run: string; job: WorkspaceTaskRequest }
-export type MonitoringReading = { code: string; unit: string; time: string; value: number | null; status: string }
-export type MonitoringSnapshot = { job: MonitoringQuery; readings: MonitoringReading[]; fetchedAt: string; unit: string | null }
+type HistoryMonitoringReading = { time: string; value: number | null; status: string }
+export type CurrentMonitoringReading = HistoryMonitoringReading & { code: string; unit: string }
+export type CurrentMonitoringSnapshot = {
+  job: Extract<MonitoringQuery, { mode: 'current' }>
+  fetchedAt: string
+  readings: CurrentMonitoringReading[]
+}
+export type HistoryMonitoringSnapshot = {
+  job: Extract<MonitoringQuery, { mode: 'history' }>
+  fetchedAt: string
+  unit: string
+  readings: HistoryMonitoringReading[]
+}
+export type MonitoringSnapshot = CurrentMonitoringSnapshot | HistoryMonitoringSnapshot
 export type AssessmentSnapshot = {
   job: Extract<WorkspaceTaskRequest, { mode: 'assessment' }>
   session: string
   assessment: RoofWaterAssessmentResult
   maps: RoofMapsDto | null
 }
+export type AssessmentPageSnapshot = Omit<AssessmentSnapshot, 'assessment'> & {
+  assessment: Omit<RoofWaterAssessmentResult, 'sources'> & {
+    sources: { configurationRevision: string | null; spatialFileNames: string[]; hasMonitoringSource: boolean }
+  }
+}
 export type WorkspaceSnapshot = MonitoringSnapshot | AssessmentSnapshot
 export type StaticDataRow = Record<string, string>
 export type StaticDataTable = 'mine' | 'faces' | 'holes' | 'areas' | 'stations' | 'coal'
-export type MonitoringStation = { code: string; name: string; kind: string; unit: string; xy?: XY }
+export type MonitoringStation = { code: string; name: string; kind: string; xy?: XY }
 export type MineOverview = {
-  name: string
-  revision: string
-  registered: string[]
-  current: string
+  mineName: string
+  selectedWorkfaceCode: string
+  registeredWorkfaceCodes: string[]
+  workfacesWithInvalidBoundaries: string[]
   aquifer: string
-  unverified: string[]
-  counts: Record<StaticDataTable, number>
   warnings: string[]
-  mine: XY[]
-  faces: Record<string, XY[]>
-  areas: Record<string, XY[]>
-  holes: { name: string; xy: XY }[]
-  stations: MonitoringStation[]
-  focus: { name: string; code: string }[]
-  coal: StaticDataRow[]
+  mineBoundary: XY[]
+  workfaceBoundaries: Record<string, XY[]>
+  waterloggedAreaBoundaries: Record<string, XY[]>
+  boreholeMarkers: { name: string; xy: XY }[]
+  boreholeCount: number
+  monitoringStations: MonitoringStation[]
+  primaryMonitoringStations: { name: string; code: string }[]
+  coalThicknessSamples: { positionM: number; thicknessM: number | null }[]
 }
 export function matchesWorkspaceTask(left: WorkspaceTaskRequest, right: WorkspaceTaskRequest) {
   if (left.mode === 'current') return right.mode === 'current'
@@ -103,12 +119,9 @@ export const STATIC_ZONE_DEFINITIONS = {
 
 type StaticPartition = {
   grade: number | null
-  // 按静态 1～5 级排列，仅统计目标工作面内参与对应分项计算的面积。
-  areaByGradeM2: number[] | null
   unavailableReason: string | null
 }
 export type StaticAssessmentResult = {
-  workfaceAreaM2: number | null
   partitionResults: {
     waterRichness: StaticPartition & { specificCapacity: number | null }
     waterConductingChannel: StaticPartition & { protectionMarginM: number | null }
@@ -132,39 +145,22 @@ export type WaterloggedAreaAssessment = {
   distanceM: number | null
   warningGrade: number | null
   unavailableReason: string | null
+  description: string | null
 }
 
-type BeijingTimeWindow = { start: string; end: string }
-type RainfallReading = { observedAt: string; rainfallRateMmPerMin: number }
 type RainfallAssessment = {
   pointCode: string | null
-  window: BeijingTimeWindow
   cumulativeRainfallMm: number | null
   rainfallCondition: number | null
-  validReadingCount: number | null
-  startReading: RainfallReading | null
-  realtimeReading: RainfallReading | null
-  startBasis: 'observed-rate' | 'realtime-zero' | null
   description: string | null
   unavailableReason: string | null
 }
-type InflowPeriod = {
-  window: BeijingTimeWindow
-  totalVolumeM3: number | null
-  missingHourCount: number | null
-  missingHourRanges: BeijingTimeWindow[] | null
-}
-type WaterLevelReading = { observedAt: string; waterLevelM: number }
 export type DynamicAssessmentResult = {
-  sourceStatus: 'available' | 'unavailable' | 'unauthorized'
   rainfall3h: RainfallAssessment
   rainfall6h: RainfallAssessment
   rainfall12h: RainfallAssessment
   inflow: {
     pointCode: string | null
-    observationPeriod: InflowPeriod
-    baselinePeriod: InflowPeriod
-    baselineDailyVolumeM3: number | null
     increasePercent: number | null
     warningGrade: number | null
     description: string
@@ -173,7 +169,6 @@ export type DynamicAssessmentResult = {
   drainage: {
     pointCode: string | null
     dailyDrainageM3: number | null
-    observedAt: string | null
     warningGrade: number | null
     description: string | null
     unavailableReason: string | null
@@ -181,21 +176,7 @@ export type DynamicAssessmentResult = {
   boreholeWaterLevel: {
     pointCode: string | null
     boreholeId: string | null
-    distanceM: number | null
-    skippedBoreholeIds: string[]
-    latestReading: WaterLevelReading | null
-    referenceReading: WaterLevelReading | null
     waterLevelDropM: number | null
-    baseline: {
-      window: BeijingTimeWindow
-      validReadingCount: number | null
-      firstObservedAt: string | null
-      lastObservedAt: string | null
-      spanDays: number | null
-      meanWaterLevelM: number | null
-      maximumVariationM: number | null
-      absoluteDeviationM: number | null
-    }
     warningGrade: number | null
     description: string | null
     unavailableReason: string | null
@@ -208,17 +189,15 @@ export type MonitoringComposite = {
   warningGrade: number | null
   minimumWarningGrade: number | null
 }
-type MatrixScore = { originalGrade: number; score: number; role: string }
 export type ComprehensiveAssessmentResult = {
   method: 'emergency' | 'matrix' | 'unavailable'
   warningGrade: 1 | 3 | 4 | null
   monitoringComposite: MonitoringComposite
-  emergencyRule: { id: Rule; triggeredRuleEvidence: string } | null
+  emergencyRuleId: Rule | null
   matrixResult: {
-    scores: Record<ScoreId, MatrixScore>
+    scores: Record<ScoreId, number>
     waterSourceIndex: number
     waterSourceLevel: number
-    channelLevel: number
     comprehensiveRiskScore: number
   } | null
   missingIndicators: { id: ScoreId | 'inflow'; unavailableReason: string }[]
@@ -230,7 +209,10 @@ export const ASSESSMENT_SCORE_NAMES = {
   C1: '富水性', C3: '静态危险性', C4: '长观孔水位', C5: '积水区距离', C6: '导水通道', inflow: '涌水量增幅',
 }
 export const MATRIX_SCORE_IDS: readonly ScoreId[] = ['C1', 'C3', 'C4', 'C5', 'C6']
-export const WATER_SOURCE_FORMULA = 'S1 = 0.067×C1 + 0.144×C3 + 0.067×C4 + 0.144×C5'
+// 计算和水源评分用途说明使用同一组整数千分权重。
+export const WATER_SOURCE_WEIGHTS_THOUSANDTHS = { C1: 67, C3: 144, C4: 67, C5: 144 } as const
+export const WATER_SOURCE_FORMULA = 'S1 = ' + Object.entries(WATER_SOURCE_WEIGHTS_THOUSANDTHS)
+  .map(([id, weight]) => `${(weight / 1000).toFixed(3)}×${id}`).join(' + ')
 export type RoofWarningArgs = {
   workface: string; mine?: string; scope?: 'full' | 'static' | 'dynamic'; assessment_time?: string
 }
@@ -265,7 +247,6 @@ export type RoofWarningToolResult = {
   answer: string
   session: string
   roofMaps: string | null
-  mapWarning: string | null
   receipt: WorkspaceTaskReceipt | null
 }
 export type MonitoringToolResult = {

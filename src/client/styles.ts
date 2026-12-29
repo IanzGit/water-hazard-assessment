@@ -450,7 +450,8 @@ export const styles = /* css */ `
 }
 .wh .summary {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 10px;
   margin: 8px 0 14px;
 }
@@ -529,9 +530,6 @@ export const styles = /* css */ `
   }
   .wh .resultGrid {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .wh .summary {
-    grid-template-columns: 1fr 1fr;
   }
   .wh .panel {
     padding: 14px;

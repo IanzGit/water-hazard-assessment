@@ -1,5 +1,8 @@
 import React, { useRef, useState } from 'react'
-import { WARNING_NAMES, ASSESSMENT_SCORE_NAMES, MATRIX_SCORE_IDS, WATER_SOURCE_FORMULA, STATIC_ZONE_DEFINITIONS, type AssessmentSnapshot, type RoofWaterAssessmentResult, type StaticAssessmentResult, type DynamicAssessmentResult, type WorkspaceTaskReceipt } from '../contracts.ts'
+import {
+  WARNING_NAMES, ASSESSMENT_SCORE_NAMES, MATRIX_SCORE_IDS, WATER_SOURCE_FORMULA, WATER_SOURCE_WEIGHTS_THOUSANDTHS, STATIC_ZONE_DEFINITIONS,
+  type AssessmentPageSnapshot, type StaticAssessmentResult, type DynamicAssessmentResult, type WorkspaceTaskReceipt,
+} from '../contracts.ts'
 import { Icon, RoofMapCanvas, renderStaticAssessmentMap } from './visuals.tsx'
 import { readSnapshot } from './workspace-api.ts'
 import { styles, REPORT_PRINT_STYLES } from './styles.ts'
@@ -7,21 +10,12 @@ import { styles, REPORT_PRINT_STYLES } from './styles.ts'
 const formatIndicatorValue = (amount: number | null, unit: string) =>
   amount === null ? '—' : `${Number(amount.toFixed(6))} ${unit}`.trimEnd()
 
-function staticRows(assessment: StaticAssessmentResult) {
-  const { waterRichness, waterConductingChannel, staticHazard } = assessment.partitionResults
-  // definition 提供分区名称、单位和图例，partition 提供等级、面积和缺项，mean 用于展示代表值。
-  return [
-    { definition: STATIC_ZONE_DEFINITIONS.richness, partition: waterRichness, mean: waterRichness.specificCapacity },
-    { definition: STATIC_ZONE_DEFINITIONS.channel, partition: waterConductingChannel, mean: waterConductingChannel.protectionMarginM },
-    { definition: STATIC_ZONE_DEFINITIONS.hazard, partition: staticHazard, mean: staticHazard.hazardIndex },
-  ]
-}
 function dynamicRows(assessment: DynamicAssessmentResult) {
   const { rainfall3h, rainfall6h, rainfall12h, inflow, drainage, boreholeWaterLevel } = assessment
   const rainfallGrade = (condition: number | null) =>
     condition === null ? '—' : condition === 0 ? '未达雨量阈值' : WARNING_NAMES[condition] + '雨量条件'
   const warningGrade = (grade: number | null) => grade === null ? '—' : WARNING_NAMES[grade]
-  // title 为指标名，reading 提供测点与统计详情，amount、unit、grade 分别用于表格的数值、单位和等级。
+  // 表格展示指标、代表值和等级，监测分析使用对应分项的测点、描述及缺项原因。
   return [
     { title: '3 h 累计降雨量', reading: rainfall3h, amount: rainfall3h.cumulativeRainfallMm, unit: 'mm', grade: rainfallGrade(rainfall3h.rainfallCondition) },
     { title: '6 h 累计降雨量', reading: rainfall6h, amount: rainfall6h.cumulativeRainfallMm, unit: 'mm', grade: rainfallGrade(rainfall6h.rainfallCondition) },
@@ -33,36 +27,34 @@ function dynamicRows(assessment: DynamicAssessmentResult) {
   ]
 }
 
-function AssessmentSummary({ assessmentResult }: { assessmentResult: RoofWaterAssessmentResult }) {
+function AssessmentSummary({ assessmentResult }: { assessmentResult: AssessmentPageSnapshot['assessment'] }) {
   const comprehensive = assessmentResult.comprehensiveAssessment
-  const grade = comprehensive?.warningGrade
   return (
     <>
       <div className="summary">
-        <div>
-          <small>综合预警 · 试算</small>
-          <b className={'risk' + grade}>{grade ? WARNING_NAMES[grade] + '预警' : '等级未确定'}</b>
-        </div>
-        <div>
-          <small>判定依据</small>
-          <b>
-            {comprehensive?.method === 'emergency'
-              ? '紧急规则 ' + comprehensive.emergencyRule?.id
-              : comprehensive?.method === 'matrix'
-                ? '乘积矩阵 · ' + comprehensive.matrixResult?.comprehensiveRiskScore + ' 分'
-                : '资料不足'}
-          </b>
-        </div>
-        <div>
-          <small>工作面面积</small>
-          <b>{assessmentResult.staticAssessment?.workfaceAreaM2 != null ? assessmentResult.staticAssessment.workfaceAreaM2.toFixed(2) + ' m²' : '—'}</b>
-        </div>
+        {comprehensive && <>
+          <div>
+            <small>综合预警 · 试算</small>
+            {comprehensive.warningGrade === null ? <b>等级未确定</b> : (
+              <b className={'risk' + comprehensive.warningGrade}>{WARNING_NAMES[comprehensive.warningGrade]}预警</b>
+            )}
+          </div>
+          <div>
+            <small>判定方式</small>
+            <b>{comprehensive.method === 'emergency' ? '紧急规则 ' + comprehensive.emergencyRuleId
+              : comprehensive.method === 'matrix' ? '乘积矩阵' : '无法判定'}</b>
+          </div>
+          {comprehensive.matrixResult && <div>
+            <small>综合风险评分</small>
+            <b>{comprehensive.matrixResult.comprehensiveRiskScore} 分</b>
+          </div>}
+        </>}
         <div>
           <small>评估状态</small>
           <b>{assessmentResult.assessmentStatus}</b>
         </div>
       </div>
-      {comprehensive?.method === 'emergency' && <p>{comprehensive.description}</p>}
+      {comprehensive && <p className="comprehensiveConclusion">{comprehensive.description}</p>}
       {(assessmentResult.assessmentStatus !== '完成' || !!comprehensive?.missingIndicators.length) && (
         <p className="err">缺项不代表无风险。{comprehensive?.missingIndicators.map(({ id, unavailableReason }) =>
           ASSESSMENT_SCORE_NAMES[id] + '：' + unavailableReason).join('；')}</p>
@@ -71,22 +63,41 @@ function AssessmentSummary({ assessmentResult }: { assessmentResult: RoofWaterAs
     </>
   )
 }
-function StaticAssessmentTable({ assessment }: { assessment: StaticAssessmentResult }) {
+function StaticAssessmentDetails({ assessment }: { assessment: StaticAssessmentResult }) {
+  const { partitionResults: { waterRichness, waterConductingChannel, staticHazard }, descriptions } = assessment
+  const rows = [
+    { definition: STATIC_ZONE_DEFINITIONS.richness, partition: waterRichness,
+      mean: waterRichness.specificCapacity, description: descriptions.waterRichness },
+    { definition: STATIC_ZONE_DEFINITIONS.channel, partition: waterConductingChannel,
+      mean: waterConductingChannel.protectionMarginM, description: descriptions.waterConductingChannel },
+    { definition: STATIC_ZONE_DEFINITIONS.hazard, partition: staticHazard,
+      mean: staticHazard.hazardIndex, description: descriptions.staticHazard },
+  ]
   return (
-    <div className="scroll">
-      <table>
-        <thead><tr><th>静态指标</th><th>代表值</th><th>等级</th></tr></thead>
-        <tbody>
-          {staticRows(assessment).map(({ definition, partition, mean }) => (
-            <tr key={definition.title}>
-              <td>{definition.title}{partition.unavailableReason && <small>{partition.unavailableReason}</small>}</td>
-              <td>{formatIndicatorValue(mean, definition.unit)}</td>
-              <td>{partition.grade === null ? '—' : partition.grade + ' 级 · ' + definition.levels[partition.grade - 1]}</td>
-            </tr>
+    <>
+      <div className="scroll">
+        <table>
+          <thead><tr><th>静态指标</th><th>代表值</th><th>等级</th></tr></thead>
+          <tbody>
+            {rows.map(({ definition, partition, mean }) => (
+              <tr key={definition.title}>
+                <td>{definition.title}{partition.unavailableReason && <small>{partition.unavailableReason}</small>}</td>
+                <td>{formatIndicatorValue(mean, definition.unit)}</td>
+                <td>{partition.grade === null ? '—' : partition.grade + ' 级 · ' + definition.levels[partition.grade - 1]}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {rows.some(({ description }) => description) && (
+        <details open>
+          <summary>静态研判分析</summary>
+          {rows.map(({ definition, description }) => (
+            description && <p key={definition.title}>{description}</p>
           ))}
-        </tbody>
-      </table>
-    </div>
+        </details>
+      )}
+    </>
   )
 }
 function DynamicAssessmentTable({ assessment, full }: { assessment: DynamicAssessmentResult; full: boolean }) {
@@ -95,11 +106,11 @@ function DynamicAssessmentTable({ assessment, full }: { assessment: DynamicAsses
     <>
       <div className="scroll">
         <table>
-          <thead><tr><th>动态指标</th><th>代表值</th><th>判定</th></tr></thead>
+          <thead><tr><th>动态指标</th><th>代表值</th><th>判定等级</th></tr></thead>
           <tbody>
-            {rows.map(({ title, reading, amount, unit, grade }) => (
+            {rows.map(({ title, amount, unit, grade }) => (
               <tr key={title}>
-                <td>{title}<small>{reading.pointCode}</small></td>
+                <td>{title}</td>
                 <td>{formatIndicatorValue(amount, unit)}</td>
                 <td>{grade}</td>
               </tr>
@@ -108,87 +119,67 @@ function DynamicAssessmentTable({ assessment, full }: { assessment: DynamicAsses
         </table>
       </div>
       <details open={full}>
-        <summary>监测证据与缺项</summary>
+        <summary>动态研判分析</summary>
         {rows.map(({ title, reading }) => (
           <p key={title}>
-            <strong>{title}　</strong>
-            {[reading.description, reading.unavailableReason].filter(Boolean).join('，')}
+            <strong>{title}</strong>
+            {reading.pointCode && <small> · 测点 {reading.pointCode}</small>}
+            {'　'}{[reading.description, reading.unavailableReason].filter(Boolean).join(' ')}
           </p>
         ))}
-        <p>长观孔采用矿井暂行判据。正降幅表示水位下降。</p>
       </details>
     </>
   )
 }
-function AssessmentEvidence({ assessmentResult, full }: { assessmentResult: RoofWaterAssessmentResult; full: boolean }) {
-  const { comprehensiveAssessment, waterloggedAreaAssessment, staticAssessment } = assessmentResult
-  const monitoringComposite = comprehensiveAssessment?.monitoringComposite
-  const matrixResult = comprehensiveAssessment?.matrixResult
+function AssessmentEvidence({ assessmentResult, full }: { assessmentResult: AssessmentPageSnapshot['assessment']; full: boolean }) {
+  const { comprehensiveAssessment, waterloggedAreaAssessment, staticAssessment, dynamicAssessment } = assessmentResult
+  if (!comprehensiveAssessment) return null
+  const { monitoringComposite, matrixResult, uncheckedRules } = comprehensiveAssessment
+  const partitions = staticAssessment?.partitionResults
+  const originalGrades = {
+    C1: partitions?.waterRichness.grade ?? null,
+    C3: partitions?.staticHazard.grade ?? null,
+    C4: dynamicAssessment?.boreholeWaterLevel.warningGrade ?? null,
+    C5: waterloggedAreaAssessment?.warningGrade ?? null,
+    C6: partitions?.waterConductingChannel.grade ?? null,
+  }
   return (
-    <>
-      {comprehensiveAssessment && monitoringComposite && <details open={full}>
-        <summary>综合预警依据</summary>
-        <p>
-          监测复合预警　
-          {monitoringComposite.warningGrade !== null
-            ? WARNING_NAMES[monitoringComposite.warningGrade]
-            : monitoringComposite.minimumWarningGrade !== null
-              ? '未确定，至少' + WARNING_NAMES[monitoringComposite.minimumWarningGrade]
-              : '未确定'}
-        </p>
-        {waterloggedAreaAssessment && <p>
-          最近积水区　
-          {waterloggedAreaAssessment.distanceM !== null
-            ? waterloggedAreaAssessment.areaId + ' · ' + waterloggedAreaAssessment.distanceM.toFixed(2) + ' m' +
-              (waterloggedAreaAssessment.warningGrade === null ? '' : ' · ' + WARNING_NAMES[waterloggedAreaAssessment.warningGrade])
-            : waterloggedAreaAssessment.unavailableReason}
-        </p>}
-        {matrixResult && (
-          <>
-            <p>{WATER_SOURCE_FORMULA}，本次 S1 为 {matrixResult.waterSourceIndex.toFixed(3)}。</p>
-            <p>水源 {matrixResult.waterSourceLevel} 级 × 通道 {matrixResult.channelLevel} 级，综合评分 {matrixResult.comprehensiveRiskScore} 分。</p>
-            <table>
-              <thead><tr><th>指标</th><th>等级</th><th>评分</th><th>用途</th></tr></thead>
-              <tbody>
-                {MATRIX_SCORE_IDS.map(id => {
-                  const { originalGrade, score, role } = matrixResult.scores[id]
-                  return (
-                    <tr key={id}>
-                      <td>{id} {ASSESSMENT_SCORE_NAMES[id]}</td>
-                      <td>{id === 'C4' || id === 'C5' ? WARNING_NAMES[originalGrade] : originalGrade + ' 级'}</td>
-                      <td>{score}</td>
-                      <td>{role}</td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </>
-        )}
-        {!!comprehensiveAssessment.uncheckedRules.length && <p>未完整核查　{comprehensiveAssessment.uncheckedRules.join('、')}</p>}
-      </details>}
-      {staticAssessment && <details open={full}>
-        <summary>分区面积与计算依据</summary>
-        <div className="scroll">
+    <details open={full}>
+      <summary>综合预警依据</summary>
+      <p>
+        监测复合预警　
+        {monitoringComposite.warningGrade !== null
+          ? WARNING_NAMES[monitoringComposite.warningGrade]
+          : monitoringComposite.minimumWarningGrade !== null
+            ? '等级未确定，至少为' + WARNING_NAMES[monitoringComposite.minimumWarningGrade]
+            : '等级未确定'}
+      </p>
+      {waterloggedAreaAssessment?.description && <p>{waterloggedAreaAssessment.description}</p>}
+      {matrixResult && (
+        <>
+          <p>{WATER_SOURCE_FORMULA}</p>
           <table>
-            <thead><tr><th>面积 m²</th>{[1, 2, 3, 4, 5].map(grade => <th key={grade}>{grade} 级</th>)}</tr></thead>
+            <thead><tr><th>指标</th><th>分项等级</th><th>评分</th><th>用途</th></tr></thead>
             <tbody>
-              {staticRows(staticAssessment).map(({ definition, partition }) => (
-                <tr key={definition.title}>
-                  <td>{definition.title}</td>
-                  {(partition.areaByGradeM2 ?? [null, null, null, null, null]).map((area, gradeIndex) => (
-                    <td key={gradeIndex}>{area === null ? '—' : area.toFixed(2)}</td>
-                  ))}
-                </tr>
-              ))}
+              {MATRIX_SCORE_IDS.map(id => {
+                const originalGrade = originalGrades[id]
+                const gradeText = originalGrade === null ? '—' : id === 'C4' || id === 'C5' ? WARNING_NAMES[originalGrade] : originalGrade + ' 级'
+                const role = id === 'C6' ? '通道档位' : `S1 权重 ${(WATER_SOURCE_WEIGHTS_THOUSANDTHS[id] / 1000).toFixed(3)}`
+                return (
+                  <tr key={id}>
+                    <td>{id} {ASSESSMENT_SCORE_NAMES[id]}</td>
+                    <td>{gradeText}</td>
+                    <td>{matrixResult.scores[id]}</td>
+                    <td>{role}</td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
-        </div>
-        {staticAssessment.descriptions.waterRichness && <p>{staticAssessment.descriptions.waterRichness}</p>}
-        {staticAssessment.descriptions.waterConductingChannel && <p>{staticAssessment.descriptions.waterConductingChannel}</p>}
-        {staticAssessment.descriptions.staticHazard && <p>{staticAssessment.descriptions.staticHazard}</p>}
-      </details>}
-    </>
+        </>
+      )}
+      {!!uncheckedRules.length && <p>未完整核查　{uncheckedRules.join('、')}</p>}
+    </details>
   )
 }
 
@@ -198,7 +189,7 @@ export function ResultPage({
   back,
   signal,
 }: {
-  snapshot: AssessmentSnapshot
+  snapshot: AssessmentPageSnapshot
   receipt: WorkspaceTaskReceipt
   back: () => void
   signal: AbortSignal
@@ -277,7 +268,7 @@ export function ResultPage({
             <AssessmentSummary assessmentResult={assessmentResult} />
             {staticAssessment && <>
               <h3>二、静态评估</h3>
-              <StaticAssessmentTable assessment={staticAssessment} />
+              <StaticAssessmentDetails assessment={staticAssessment} />
               {figures}
               {note}
             </>}
@@ -285,13 +276,15 @@ export function ResultPage({
               <h3>三、动态评估</h3>
               <DynamicAssessmentTable assessment={dynamicAssessment} full />
             </>}
-            <h3>四、综合预警与分区依据</h3>
-            <AssessmentEvidence assessmentResult={assessmentResult} full />
+            {assessmentResult.comprehensiveAssessment && <>
+              <h3>四、综合预警</h3>
+              <AssessmentEvidence assessmentResult={assessmentResult} full />
+            </>}
             <h3>五、数据来源</h3>
             <p>本矿地质资料 · 配置版本 {sources.configurationRevision?.slice(0, 12)}</p>
-            <p>{sources.spatialFiles.map((s) => s.file.split(/[\\/]/).pop()).join('、')}</p>
+            <p>{sources.spatialFileNames.join('、')}</p>
             <p>
-              {sources.monitoringSources ? '监测数据来自管控平台，实际统计窗口与缺项见动态评估。' : '监测来源不可用。'}
+              {sources.hasMonitoringSource ? '监测数据来自管控平台，实际统计窗口与缺项见动态评估。' : '监测来源不可用。'}
             </p>
           </article>
           </div>
@@ -313,7 +306,7 @@ export function ResultPage({
               </div>
               {figures[selectedMapIndex]}
               {note}
-              <StaticAssessmentTable assessment={staticAssessment} />
+              <StaticAssessmentDetails assessment={staticAssessment} />
             </section>}
             {dynamicAssessment && <section className="panel">
               <h3>动态评估</h3>
@@ -329,7 +322,7 @@ export function ResultPage({
 
 // 离线 HTML 与 A4 打印共用同一份完整报告正文和图件。
 
-function renderOfflineReportHtml(article: HTMLElement, snapshot: AssessmentSnapshot) {
+function renderOfflineReportHtml(article: HTMLElement, snapshot: AssessmentPageSnapshot) {
   const copy = article.cloneNode(true) as HTMLElement
   // 屏幕上收起的计算依据在离线文件与打印稿中也要展开。
   for (const section of copy.querySelectorAll('details')) section.open = true
@@ -352,7 +345,7 @@ function renderOfflineReportHtml(article: HTMLElement, snapshot: AssessmentSnaps
     '</main></body></html>'
   )
 }
-async function exportAssessmentReport(article: HTMLElement, snapshot: AssessmentSnapshot, shouldPrint: boolean, signal: AbortSignal) {
+async function exportAssessmentReport(article: HTMLElement, snapshot: AssessmentPageSnapshot, shouldPrint: boolean, signal: AbortSignal) {
   const html = renderOfflineReportHtml(article, snapshot)
   if (!shouldPrint) {
     const link = document.createElement('a')

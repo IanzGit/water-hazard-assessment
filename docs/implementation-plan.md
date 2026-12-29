@@ -9,7 +9,7 @@
 | 入口选择 | 执行与交付 |
 | --- | --- |
 | 完整评估（默认） | 静态三图、同一时刻的动态六项、最近积水区距离、综合预警及依据 |
-| 仅静态 | 静态三图、工作面面积统计、代表值与等级 |
+| 仅静态 | 静态三图、代表值、等级、专业研判结论及缺项原因 |
 | 仅动态 | 雨量三个窗口、矿井涌水和排水、最近适用长观孔水位。空间资料限于工作面与选孔所需边界、监测点坐标 |
 
 ### 业务流程与工具契约
@@ -91,9 +91,11 @@ workfaces:
 2. **导水通道**。工作面铺 10 m 正方格，在煤厚覆盖范围内取局部煤厚 M 作试算采高。1 ≤ M < 3 时经验高度为 `20√M + 10`，3 ≤ M ≤ 10 时为 `20M + 10`，其余不外推。控制高度 H 取经验值与 `裂采比 × M` 的较大值。剩余厚度为 `间距 − H`，保护层余量 ΔH 再减去 `保护层系数 × M`。ΔH 从高到低依次按 ≥15、≥10、≥5、≥0、<0 m 判 1～5 级。保留余量正负号，等级不能替代实际导通核实。
 3. **静态危险性**。在导水通道有效计算点用同一克里金模型重新预测 q。用同点等级计算红柳 I040206 试算指数 `R = 0.4 × 富水性等级 + 0.6 × 导水通道等级`，达到 1.5、2.5、3.5、4.5 依次升至 2～5 级。缺任一输入等级时该位置不计算 R。不使用旧矩阵修正结果。
 
-三项分别计算 `Σ(原始数值 × 面内有效面积) / Σ面内有效面积`，按未舍入的均值分级，不平均等级，不用两个工作面均值反推 R。每项报告各等级面积和占工作面总面积比例，不统计或展示有效覆盖率与未分级面积。有效面积为零时不给均值和等级。有效零值、无效预测、覆盖范围外分别处理，不能补零。
+三项分别计算 `Σ(原始数值 × 面内有效面积) / Σ面内有效面积`，按未舍入的均值分级，不平均等级，不用两个工作面均值反推 R。有效面积为零时不给均值和等级，保留缺项原因。有效零值、无效预测、覆盖范围外分别处理，不能补零。
 
-**本地复算参照**　按当前资料和试算参数，I040206 面积约 518,644.85 m²，平均 q 约 0.159383 L/(s·m)，平均 ΔH 约 −111.1082 m，平均 R 约 5。这些数值用于复核同一批输入，不硬编码为验收结论。4.93 m 为参考均值，系数 7 为类比值，静态参数和分界值均按已确认范围试算，正式应用前需专业核定。
+按 [Q133](requirements.md#静态成果交付修订) 取消工作面总面积、各等级分区面积及占比交付，替代 Q74 和 Q76 的旧展示要求。画图和代表值继续使用各自所需的有效网格，交付范围也不含覆盖率与未分级面积。
+
+**本地复算参照**　按当前资料和试算参数，I040206 平均 q 约 0.159383 L/(s·m)，平均 ΔH 约 −111.108223 m，平均 R 为 5，三个代表等级均为 5 级。这些数值用于复核同一批输入，不硬编码为验收结论。4.93 m 为参考均值，系数 7 为类比值，静态参数和分界值均按已确认范围试算，正式应用前需专业核定。
 
 ## 动态评估
 
@@ -158,44 +160,50 @@ workfaces:
 | 阶段 | 原返回 | 现返回及使用方 |
 | --- | --- | --- |
 | 资料 | `boundaries`、`csv`、`read` 和共享 `sources` | `boundaries` 供静态分区、选孔、积水区共用，`csv`、`read` 处理资料读取，`spatialFiles()` 在阶段结束后供业务入口汇总 |
-| 静态 | `areaM2`、`indicatorsByKind` 转 `indicators`、`basis`、`sources`、可选 `mapData` | `workfaceAreaM2`、`partitionResults`、`descriptions` 供综合、聊天、报告复用。静态函数另交付 `mapData` 供制图 |
-| 动态 | `DynamicIndicator[]`，每行 `metric`、`title`、`pointName`、`value`、`unit`、`grade` 或 `rainBand`、`evidence` | `sourceStatus` 加六项具名成果。综合使用水位与涌水的等级，聊天和报告从这六项组织表格 |
-| 最近积水区 | `value: { id, distanceM }` 或 `reason` | `areaId`、`distanceM`、`warningGrade`、`unavailableReason`。距离分级供 C5，页面和正文直接展示同一个等级 |
-| 综合 | `monitoring`、`missing`、`uncheckedRules` 加各路径的 `method`、`grade`、`rule/evidence` 或 `scores/risk` | `monitoringComposite`、`missingIndicators`、`uncheckedRules`、`method`、`warningGrade`、`emergencyRule`、`matrixResult`、`description`。判定结果一次交付给正文与报告 |
+| 静态 | `areaM2`、`indicatorsByKind` 转 `indicators`、`basis`、`sources`、可选 `mapData` | `partitionResults` 供综合与结果展示，`descriptions` 供聊天、概览及报告复用。静态函数另交付 `mapData` 供制图 |
+| 动态 | `DynamicIndicator[]`，随后演变为六项具名结果及结构化统计明细 | 六项具名结果集中交付代表值、分项判定、研判描述和缺项原因。综合读取水位及涌水既定字段，聊天和报告复用同一组描述 |
+| 最近积水区 | `value: { id, distanceM }` 或 `reason` | `areaId`、`distanceM`、`warningGrade`、`unavailableReason`、`description`。距离等级供 C5，聊天和报告复用距离研判说明 |
+| 综合 | `monitoring`、`missing`、`uncheckedRules` 加各路径的 `method`、`grade`、`rule/evidence` 或 `scores/risk` | `monitoringComposite`、`missingIndicators`、`uncheckedRules`、`method`、`warningGrade`、`emergencyRuleId`、`matrixResult`、`description`。判定结果一次交付给正文与报告 |
 | 业务入口 | 从工具交付类型反推的扁平评估摘要，加独立图件与阻断原因 | `RoofWaterAssessmentResult` 以 `assessment` 交付，独立图件为 `mapData` |
 | 工具与快照 | 研判工具顶层混合业务与交付字段，页面复制工具结果并另存图件。监测工具保存时独自加入 `source` | 研判工具分开 `assessment` 与交付字段。监测工具返回和任务保存使用同一对象。页面按回执复读独立快照 |
 
 ### 静态与空间字段
 
-- `workfaceAreaM2` 为设计边界总面积。三个 `partitionResults` 分项各有 `grade`、`areaByGradeM2`（按 1～5 级排列的工作面有效面积）和 `unavailableReason`。
+- `partitionResults` 的每个分项均有代表值、`grade` 和 `unavailableReason`。
 - `waterRichness.specificCapacity` 是面积加权单位涌水量，单位 L/(s·m)。`waterConductingChannel.protectionMarginM` 是面积加权保护层余量，单位 m。`staticHazard.hazardIndex` 是面积加权危险性指数。
-- `descriptions` 按同名三项分别记录插值与外推、工作面保护层试算参数、静态危险性权重。静态函数另返 `mapData`，含版本、矿井和工作面名称、井田和工作面边界、钻孔标记、各图标题和图例、网格布局、颜色索引及适用的煤厚东向范围。
-- 选孔交付 `boreholeId`、`distanceM`、`skippedBoreholeIds`、`unavailableReason`。水位计算仅对选中孔取数，保留孔号、距工作面最短距离和坐标无效候选。最近积水区交付区号、距离、等级及缺项原因，距离为米。
+- `descriptions` 按同名三项交付业务依据、分区分析和工作面研判结论，未取得有效代表值或等级时对应描述为 `null`。静态函数另返 `mapData`，含版本、矿井和工作面名称、井田和工作面边界、钻孔标记、各图标题和图例、网格布局、颜色索引及适用的煤厚东向范围。
+- 选孔交付 `boreholeId`、`distanceM`、`skippedBoreholeIds`、`unavailableReason`。水位计算仅对选中孔取数，保留孔号、距工作面最短距离和坐标无效候选。最近积水区交付区号、最短平面距离、等级、缺项原因和专业描述，距离为米。有效距离为零表示区域接触或重叠。
 
 ### 动态字段
 
 | 分项 | 结构化字段与含义 |
 | --- | --- |
-| 所有分项 | `pointCode` 为配置点号，`description` 解释计算依据，`unavailableReason` 说明无法计算或评级的原因。阶段 `sourceStatus` 区分服务可用、不可用及未获授权 |
-| `rainfall3h`、`rainfall6h`、`rainfall12h` | `window` 为各自起止时刻，`cumulativeRainfallMm` 为累计雨量，`rainfallCondition` 为雨量条件档位。另有窗口内 `validReadingCount`、`startReading`（计算起点的最近有效读数）、`realtimeReading`（有效实时雨强候选）、`startBasis`（沿用雨强或近期实时零值推定）。读数含 `observedAt` 和 `rainfallRateMmPerMin` |
-| `inflow` | `observationPeriod` 为 24 小时观测期，`baselinePeriod` 为此前 7 天，两者各保留 `window`、`totalVolumeM3`、`missingHourCount`、`missingHourRanges`。另交付 `baselineDailyVolumeM3` 日均值、`increasePercent` 增幅及 `warningGrade` |
-| `drainage` | `dailyDrainageM3` 为当日累计排水量，`observedAt` 为最新有效累计读数的实际采集时间，`warningGrade` 为分项等级 |
-| `boreholeWaterLevel` | `boreholeId`、`distanceM`、`skippedBoreholeIds` 保留选孔依据。`latestReading`、`referenceReading` 各含 `waterLevelM` 和 `observedAt`，交付 `waterLevelDropM` 及 `warningGrade` |
-| 长观孔 `baseline` | `window` 是 30 天历史期，`validReadingCount` 为有效观测数，`firstObservedAt`、`lastObservedAt` 和 `spanDays` 记录实际覆盖，`meanWaterLevelM`、`maximumVariationM` 和 `absoluteDeviationM` 为评级所用均值、变幅及绝对偏差 |
+| 所有分项 | `pointCode` 为配置点号。`description` 交付本项监测依据、关键数据和研判结论。`unavailableReason` 说明未获授权、来源不可用或无法计算与评级的原因 |
+| `rainfall3h`、`rainfall6h`、`rainfall12h` | `cumulativeRainfallMm` 为累计雨量，`rainfallCondition` 为雨量条件档位。描述载明各自时段、有效记录数、起点雨强和实际用到的实时雨强，必要时说明有效实时零值推定 |
+| `inflow` | `increasePercent` 为相对基线日均的变化百分比，`warningGrade` 为涌水量等级。描述载明观测与基线时段、有效累计量和日均量，缺失小时数及区间归入缺项原因 |
+| `drainage` | `dailyDrainageM3` 为当日累计排水量，`warningGrade` 为排水量等级。描述使用最新有效累计值的采集时刻 |
+| `boreholeWaterLevel` | `boreholeId` 为选定长观孔，`waterLevelDropM` 为有符号降幅，`warningGrade` 为水位等级。描述保留选孔依据、两次水位及实际采集时刻、基线时段与覆盖、可用的平均水位、最大变幅及绝对偏差 |
 
-时间均按北京时间表达，实际采集时间保留平台提供的小数秒。完整查询后的零条记录和取数失败分别表达。已查全的涌水期可明确列出缺小时，查询失败时缺失小时数和区间为空。
+时间均按北京时间表达，实际采集时间保留平台提供的小数秒。有效零值、没有有效数值和数值有效但无法评级分别表达。按 [Q134](requirements.md#动态成果交付修订)，统计中间数据留在计算函数内，必要复核信息由描述和缺项原因交付。发布前继续复核监测来源权限，授权来源记录保存在 `sources.monitoringSources`。
 
 ### 综合、来源与交付字段
 
 - `method` 为紧急、矩阵或无法确定，`warningGrade` 为综合等级。`monitoringComposite` 内含确定等级 `warningGrade` 及缺项时可确定的下限 `minimumWarningGrade`。
-- `emergencyRule` 只有实际触发才含 `id` 和 `triggeredRuleEvidence`。`matrixResult` 只有实际执行矩阵才含五个标准编号的 `scores`，各项保留 `originalGrade`、`score` 和 `role`，并列 `waterSourceIndex`（S1）、`waterSourceLevel`、`channelLevel` 和 `comprehensiveRiskScore`。
+- `emergencyRuleId` 记录实际命中的首条紧急规则。触发依据写入 `description`。`matrixResult` 只有实际完成矩阵时才交付，包含按五个标准编号保存的数值评分 `scores`、`waterSourceIndex`（S1）、`waterSourceLevel` 和 `comprehensiveRiskScore`。通道档位使用 `scores.C6`。
+- 按 [Q135](requirements.md#综合成果交付修订)，评分表从同次静态、动态及积水区分项读取原始等级，计算和显示公式、评分用途共用 `contracts.ts` 的整数千分权重。综合结论和缺项信息由正文、概览和报告复用。
 - `missingIndicators` 每项含编号 `id` 和 `unavailableReason`，`uncheckedRules` 列出未能完整核查的紧急规则，`description` 供展示判定依据。
 - `RoofWaterAssessmentResult` 有 `mineId`、`mineName`、`workfaceCode`、`assessmentTime`、`assessmentScope`、`assessmentStatus`、`unavailableReason`，以及 `staticAssessment`、`dynamicAssessment`、`waterloggedAreaAssessment`、`comprehensiveAssessment`、`sources`。
 - `sources.configurationRevision` 是本次配置版本，`spatialFiles` 含实际读取的文件名及 SHA-256，`monitoringSources` 含授权的平台、来源工具及请求。每个请求保留动作、路径、参数（含实际测点 ID 或统计区间）和完整性标志。Host 根据快照中的监测来源在读取结果和图件时复核地质工具权限。
-- `RoofWarningToolResult` 为 `assessment`、`answer`、`session`、`roofMaps`、`mapWarning`、`receipt`。页面 `AssessmentSnapshot` 只有 `job`、`session`、`assessment`、`maps`。工具的 `coalWaterHazard` 和 `waterWorkspace` 事件元数据继续用于聊天图件和页面回执匹配。
-- 监测查询快照为 `job`、`readings`、`fetchedAt`、`unit`。每条读数含点号、单位、采集时间、数值和状态，Host 仍按页读取。监测工具的 `receipt`、`summary`、`source` 同时用于返回和 DSH 任务保存，聊天渲染只用摘要。
+- `RoofWarningToolResult` 为 `assessment`、`answer`、`session`、`roofMaps`、`receipt`。聊天图件交付失败时，提示写入 `answer`。工具的 `coalWaterHazard` 和 `waterWorkspace` 事件元数据继续用于聊天图件和页面回执匹配。服务端研判快照保留 `job`、`session`、`assessment`、`maps` 和完整研判来源。Host 校验权限后，研判页面响应的 `assessment.sources` 仅含 `configurationRevision`、`spatialFileNames` 和 `hasMonitoringSource`，供显示和报告导出。
+- 实时查询快照含 `job`、`fetchedAt` 和 `readings`，逐条记录点号、单位、采集时间、数值和状态。历史快照另含统一 `unit`，点号使用 `job.code`，每条仅有 `time`、`value` 和 `status`。无历史记录时仍交付已获单位。Host 每页最多交付 2000 条，页面核对请求、总数和偏移。监测工具的 `receipt`、`summary`、`source` 同时用于返回和 DSH 任务保存，聊天渲染只用摘要。
 
 静态分项原先重复的 `kind/title/unit/levels` 由固定定义提供。移除独立的 `static.sources`、`spatialSources` 和可由请求记录还原的 `apis`、`data_access`、`pointIds`。原 `evidence` 中的复核数值和时间改用具名字段，文字仍用于正文和报告。页面快照去掉重复的聊天正文、聊天图件票据、图件发送告警和自身回执。
+
+### 工作台资料和监测浏览
+
+按 [Q136](requirements.md#工作台资料与交付修订)，`MineOverview` 交付所选工作面、登记及待核实状态、地图轮廓、钻孔标记、测点和煤厚曲线样点。工作面和积水区的展示数量由边界集合计算，`boreholeCount` 单独记录包括无有效坐标的原始行数。曲线样点只有 `positionM`、`thicknessM`，优先用进尺，缺进尺时用东向坐标。无效位置无法标绘，缺厚度值在曲线上保留断点。单表详情继续按所选工作面读取原始 CSV 列。
+
+实时查询按矿井台账组织多个测点。历史查询使用配置的水文子系统目录，依选定点号定位单个测点后按需查询。监测浏览和分析取数共用底层读取和校验，浏览保留原始时间精度、有效状态和合法重复采样。
 
 资料 → 静态、动态、最近积水区 → 综合 → 业务状态与来源 → 同一次结果生成聊天 Markdown、任务记录及页面快照 → 授权读回概览与报告 → HTML 或打印。
 
@@ -268,7 +276,7 @@ workfaces:
 | 矩阵评级 | 综合等级、原始 S1、水源等级、C6 通道等级、乘积。附 C1、C3、C4、C5、C6 评分表，分别说明指标来源、分项等级、评分及其用途 |
 | 综合等级无法确定 | 综合等级无法确定、阻断矩阵的评分及原因、未能核查的紧急规则及缺项。保留能独立取得的数值、等级和图件 |
 
-综合段落与分项段落共用一次计算结果。结构化任务结果区分综合来源、规则编号、矩阵是否计算、有效证据和缺项。保留来源、实际采集时间和数据版本等必要依据。Q71 的完成状态仍按请求范围的实际成果判定。已有综合红色但其他请求成果缺失时，综合等级和本次部分完成状态分别呈现。矩阵因紧急触发跳过时按该路径正常交付。
+综合段落与分项段落共用一次计算结果。结构化任务结果记录判定路径、实际命中的规则编号、有效矩阵评分及缺项，专业说明写入同一份综合结论。保留来源、实际采集时间和数据版本等必要依据。Q71 的完成状态仍按请求范围的实际成果判定。已有综合红色但其他请求成果缺失时，综合等级和本次部分完成状态分别呈现。矩阵因紧急触发跳过时按该路径正常交付。
 
 沿用 DSH 正文、一次任务结果保存和原图件元数据。现有应用、用户、会话图件归属仍适用。本次交付维持三张静态图，综合段落随正文提供，逐格明细和 CSV 下载不进入交付。
 
@@ -295,7 +303,11 @@ workfaces:
 | 复合两黄、两橙、已有一红但缺项、只有至少橙色 | 分别判复合橙、复合红、确定复合红、复合未确定且注明下限 |
 | 涨幅达到 100%、C3 换算 4、R2 三项橙、C5 橙且复合至少橙 | 分别验证紧急规则证据与优先顺序。确定红色时没有矩阵结果 |
 | 紧急规则缺项与矩阵缺项分别出现 | 有有效矩阵时交付矩阵等级及缺项。矩阵也缺项时说明综合等级无法确定，继续交付有效分项 |
+| 以紧急规则、矩阵及无法确定三种路径分别打开工作台与导出 | 会话正文、概览、分析报告、HTML 和 PDF 的综合结论一致。仅矩阵路径展示综合风险评分与五项评分表，从本次分项结果核对各项原始等级 |
+| 煤厚含缺项、钻孔缺坐标、历史结果跨页、聊天图件已过期 | 煤厚断点及原始表保留，钻孔数量含原始无坐标行。单点历史通过回执分页读全，统一单位与重复采样保留。聊天票据过期后报告仍可从授权页面快照独立导出 |
 | 仅静态、仅动态、来源撤权和平台归属字段不同的数据 | 只执行所请求的评估。撤权后的读数不能参与综合判定或发布。保留会话归属校验；平台测点或记录归属字段不阻断取数 |
+| 静态资料齐备、代表等级变化或分项缺失 | 核对三图、按有效面积加权的代表值以及相应等级。结论随实际输入变化，缺失分项保留原因。聊天、概览、分析报告和 HTML/PDF 导出使用相同结论，均无面积统计 |
+| 动态资料齐备、空历史实时零雨强、涌水缺整小时或水位覆盖不足 | 核对六项精简结果、实际统计时段及采集时间。零雨量注明推定依据，涌水缺项给出小时数量和区间，水位可计算降幅但不能评级时保留降幅。会话、概览、分析报告与 HTML/PDF 共用描述 |
 
 模拟测试验证数值边界、权限、矩阵和紧急路径。按仓库约定执行插件测试、类型检查、全仓测试和构建，构建时关闭应用镜像和部署配置同步。浏览器检查覆盖有变化的交付内容。
 

@@ -37,13 +37,9 @@ export async function analyzeRoofWaterWarning(
     if (unavailableReason === null) {
       const spatial = await loadAssessmentSpatialData(mineContext, workfaceCode)
       if (assessmentScope !== 'dynamic') {
-        const staticCalculation = await analyzeStaticWaterHazard(mine, workfaceCode, spatial, signal)
-        staticAssessment = {
-          workfaceAreaM2: staticCalculation.workfaceAreaM2,
-          partitionResults: staticCalculation.partitionResults,
-          descriptions: staticCalculation.descriptions,
-        }
-        mapData = staticCalculation.mapData
+        const { mapData: staticMaps, ...staticResult } = await analyzeStaticWaterHazard(mine, workfaceCode, spatial, signal)
+        staticAssessment = staticResult
+        mapData = staticMaps
       }
 
       if (assessmentTimeMs !== null) {
@@ -113,10 +109,10 @@ export async function analyzeRoofWaterWarning(
       assessmentScope, // 请求范围，决定执行及展示哪些阶段。
       assessmentStatus, // 按各项实际取得的成果汇总完成情况。
       unavailableReason, // 配置加载或目标核对失败的原因，阶段缺项由各阶段记录。
-      staticAssessment, // 静态数值和依据，跳过静态阶段时为空。
-      dynamicAssessment, // 六项动态监测结果，跳过动态阶段时为空。
-      waterloggedAreaAssessment, // 完整评估中的最近积水区结果，为综合 C5 提供距离等级。
-      comprehensiveAssessment, // 完整评估的综合判定。已执行但无法判定时保留原因。
+      staticAssessment, // 静态代表值、等级和研判结论，跳过静态阶段时为空。
+      dynamicAssessment, // 六项动态代表值、分项判定和研判描述，跳过动态阶段时为空。
+      waterloggedAreaAssessment, // 最近积水区距离等级供综合 C5 使用，专业描述供正文和报告复用。
+      comprehensiveAssessment, // 完整评估的综合结论及判定依据，分项成果由各自字段交付。
       sources: {
         configurationRevision: mineContext?.mine.revision ?? null, // 矿井配置版本，用于报告溯源。
         spatialFiles, // 实际读取的空间资料及内容哈希。

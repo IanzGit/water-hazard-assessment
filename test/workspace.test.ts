@@ -31,21 +31,26 @@ const job = {
 test('资料页排除空点号，保留无坐标点和所有工作面，异常边界只展示折线', async () => {
   const source = await loadMineDataContext(config, signal)
   const c = await loadMineOverview(source, null)
-  assert.ok('stations' in c)
+  assert.deepEqual(Object.keys(c).sort(), [
+    'mineName', 'selectedWorkfaceCode', 'registeredWorkfaceCodes', 'workfacesWithInvalidBoundaries', 'aquifer', 'warnings',
+    'mineBoundary', 'workfaceBoundaries', 'waterloggedAreaBoundaries', 'boreholeMarkers', 'boreholeCount',
+    'monitoringStations', 'primaryMonitoringStations', 'coalThicknessSamples',
+  ].sort())
   const stations = await loadMonitoringStationRows(source)
-  assert.equal(c.stations.length, stations.length)
+  assert.equal(c.monitoringStations.length, stations.length)
   assert.ok(stations.every((row) => row.fields.平台点号))
+  assert.ok(c.monitoringStations.every(point => !('unit' in point)))
   assert.deepEqual(
     [
-      c.stations.length,
-      c.stations.filter((p) => p.xy).length,
-      new Set(c.stations.flatMap((p) => (p.xy ? [p.xy.join()] : []))).size,
+      c.monitoringStations.length,
+      c.monitoringStations.filter((p) => p.xy).length,
+      new Set(c.monitoringStations.flatMap((p) => (p.xy ? [p.xy.join()] : []))).size,
     ],
     [29, 19, 11],
   )
-  assert.equal(c.focus.length, 4)
-  assert.equal(c.counts.faces, 50)
-  assert.deepEqual(c.unverified.sort(), ['I040201', 'I040202'])
+  assert.equal(c.primaryMonitoringStations.length, 4)
+  assert.equal(Object.keys(c.workfaceBoundaries).length, 50)
+  assert.deepEqual(c.workfacesWithInvalidBoundaries.sort(), ['I040201', 'I040202'])
   await assert.rejects(loadMineDataContext({ ...config, allowedMineIds: [] }, signal))
   await assert.rejects(loadStaticDataTable(source, '../../mines.yaml'))
 })
@@ -55,9 +60,14 @@ test('煤厚明细只读取对应 CSV，登记无边界及井田外边界均不�
   t.after(() => rm(directory, { recursive: true, force: true }))
   await writeFile(join(directory, 'mines.yaml'), [
     'mineId: fixture', 'name: 本地夹具', 'mineBoundaryFile: mine.csv', 'workfaceBoundaryFile: face.csv',
+    'specificCapacityFile: holes.csv',
     'workfaces:', '  F1: {thicknessFile: coal.csv}', '  F2: {thicknessFile: coal.csv}',
   ].join('\n'))
-  await writeFile(join(directory, 'coal.csv'), '位置横坐标Y,煤厚/采高(m)\n0,2\n1,3')
+  await writeFile(join(directory, 'coal.csv'), [
+    '位置横坐标Y,煤厚/采高(m),回采进尺(m),备注', '70,2,0,进尺优先', '50,,10,保留缺项',
+    '40,3,,坐标回退', '30,无效,,保留折线缺口', '60,4,无效,不使用无效进尺',
+  ].join('\n'))
+  await writeFile(join(directory, 'holes.csv'), '编号,X,Y,q\nA,1,2,0.1\nB,,2,0.2')
   const mineContext = await loadMineDataContext({
     ...config, mineCatalogFile: join(directory, 'mines.yaml'), staticDataDir: directory,
   }, signal)
@@ -69,37 +79,57 @@ test('煤厚明细只读取对应 CSV，登记无边界及井田外边界均不�
       return mineContext.readCsv(...args)
     },
   }
-  assert.equal((await loadStaticDataTable(trackReads, 'coal', 'F1')).length, 2)
+  const rawCoal = await loadStaticDataTable(trackReads, 'coal', 'F1')
+  assert.equal(rawCoal.length, 5)
+  assert.equal(rawCoal[0].fields.备注, '进尺优先')
+  assert.equal(rawCoal[1].fields['煤厚/采高(m)'], '')
   assert.deepEqual(readLabels, ['煤厚'])
   await writeFile(join(directory, 'mine.csv'), '点号,X,Y\n1,0,0\n2,10,0\n3,10,10\n4,0,10')
   await writeFile(join(directory, 'face.csv'), '工作面编号,顶点序号,X,Y\nF2,1,11,11\nF2,2,12,11\nF2,3,12,12')
   const overview = await loadMineOverview(mineContext, 'F1')
-  assert.deepEqual(overview.registered, ['F1', 'F2'])
-  assert.deepEqual(overview.unverified, ['F1', 'F2'])
-  assert.equal(overview.faces.F1, undefined)
-  assert.equal(overview.faces.F2.length, 3)
+  assert.deepEqual(overview.registeredWorkfaceCodes, ['F1', 'F2'])
+  assert.deepEqual(overview.workfacesWithInvalidBoundaries, ['F1', 'F2'])
+  assert.equal(overview.workfaceBoundaries.F1, undefined)
+  assert.equal(overview.workfaceBoundaries.F2.length, 3)
+  assert.equal(overview.boreholeCount, 2)
+  assert.deepEqual(overview.boreholeMarkers, [{ name: 'A', xy: [1, 2] }])
+  assert.deepEqual(overview.coalThicknessSamples, [
+    { positionM: 0, thicknessM: 2 }, { positionM: 10, thicknessM: null },
+    { positionM: 30, thicknessM: null }, { positionM: 40, thicknessM: 3 },
+  ])
 })
 
 test('当前值区分有效零、异常、无数据与未找到测点', async () => {
-  const { mine } = await loadMineDataContext(config, signal)
+  const context = await loadMineDataContext(config, signal)
+  const { mine } = context
   const definitions = ['zero', 'invalid', 'missing'].map((code, offset) => ({
     Code: code, PointId: offset + 1, UnitId: mine.platformUnitId, SubSysId: mine.subSysId,
     ValueTypeId: 1, Unit: 'm',
   }))
   const sample = { ValueTime: job.start, Value: 0, DevStatusId: 110, ValueStatusId: 1, ValueValid: 1 }
+  let stationReads = 0
   const snapshot = await queryMonitoring(
-    mine, ['zero', 'invalid', 'missing', 'unknown'], { mode: 'current' },
+    { ...context, readCsv: async file => {
+      assert.equal(file, mine.monitoringCoordinatesFile)
+      stationReads++
+      return ['zero', 'invalid', 'missing', 'unknown', ''].map((code, i) => ({ line: i+2, fields: { 平台点号: code } }))
+    } }, { mode: 'current' },
     async ({ action }) => action === 'water-point-definitions' ? definitions
       : [{ ...sample, PointId: 1 }, { ...sample, PointId: 2, DevStatusId: 0 }],
-    signal,
   )
+  assert.equal(stationReads, 1)
+  assert.ok(!('unit' in snapshot))
+  assert.deepEqual(Object.keys(snapshot).sort(), ['fetchedAt', 'job', 'readings'])
+  assert.deepEqual(snapshot.readings[0], { code: 'zero', unit: 'm', time: job.start, status: '有效', value: 0 })
   assert.deepEqual(snapshot.readings.map(reading => [reading.code, reading.status, reading.value]), [
     ['zero', '有效', 0], ['invalid', '无效', 0], ['missing', '无数据', null], ['unknown', '未找到测点', null],
   ])
 })
 
 test('历史按七天分段，保留合法重复采样与无效标记，校验查询参数并按点号取数', async () => {
-  const { mine } = await loadMineDataContext(config, signal)
+  const source = await loadMineDataContext(config, signal)
+  const context = { ...source, readCsv: async () => assert.fail('历史查询不读取本地测点台账') }
+  const { mine } = context
   const d = {
     UnitId: mine.platformUnitId,
     SubSysId: mine.subSysId,
@@ -108,35 +138,40 @@ test('历史按七天分段，保留合法重复采样与无效标记，校验�
     Unit: 'm',
     Code: 'code',
   }
-  const sample = { PointId: 12, Value: 0, ValueTime: job.start, ValueValid: 1 }
+  const sample = { PointId: 12, Value: 0, ValueTime: job.start + '.1234567', ValueValid: 1 }
   let n = 0
   const data = await queryMonitoring(
-    mine,
-    ['code'],
+    context,
     validateMonitoringQuery(job),
     async (req) => {
-      if (req.action === 'water-point-definitions') return [d]
+      if (req.action === 'water-point-definitions') {
+        assert.deepEqual(req.params, { subSysId: Number(mine.subSysId) })
+        return [d, { ...d, Code: 'other', PointId: 13 }]
+      }
+      assert.equal(req.params.pointIds, '12')
       n++
-      return n === 1 ? [sample, sample, { ...sample, ValueValid: false }] : []
+      return n === 1 ? [sample, sample, { ...sample, ValueValid: false }, { ...sample, Value: '' }] : []
     },
-    signal,
   )
   assert.equal(n, 2)
-  assert.deepEqual(
-    data.readings.map((r) => r.status),
-    ['有效', '有效', '无效'],
-  )
-  assert.equal(data.readings[0].value, 0)
+  assert.ok('unit' in data)
+  assert.equal(data.unit, 'm')
+  assert.deepEqual(data.readings, [
+    { time: sample.ValueTime, value: 0, status: '有效' }, { time: sample.ValueTime, value: 0, status: '有效' },
+    { time: sample.ValueTime, value: 0, status: '无效' }, { time: sample.ValueTime, value: null, status: '无效' },
+  ])
   assert.throws(() => validateMonitoringQuery({ ...job, userId: 'b' }))
   assert.throws(() => validateMonitoringQuery({ ...job, start: job.end }))
-  await assert.rejects(queryMonitoring(mine, ['other'], job, async () => [], signal))
+  await assert.rejects(queryMonitoring(context, job, async () => []), /未找到测点/)
+  const empty = await queryMonitoring(context, job, async req => req.action === 'water-point-definitions' ? [d] : [])
+  assert.ok('unit' in empty)
+  assert.equal(empty.unit, 'm')
+  assert.deepEqual(empty.readings, [])
   let crossRequests = 0
   const crossUnit = await queryMonitoring(
-    mine,
-    ['code'],
+    context,
     job,
     async (req) => (req.action === 'water-point-definitions' ? [d] : ++crossRequests === 1 ? [{ ...sample, UnitId: 5 }] : []),
-    signal,
   )
   assert.equal(crossUnit.readings[0].value, 0)
 })
@@ -171,7 +206,8 @@ test('结果必须来自匹配 rpcId 的轮次，同一回执去重，多次执�
 
 test('页面快照复读复核来源、用户和根会话，拒绝撤权、过期及重复 session', async (t) => {
   const store = createSnapshots()
-  const data = { job, readings: [], fetchedAt: '2025-06-09 00:00:00' }
+  const reading = { time: '2025-06-01 00:00:00', value: 0, status: '有效' }
+  const data = { job, readings: Array.from({ length: 2001 }, () => reading), fetchedAt: '2025-06-09 00:00:00', unit: 'm' }
   const receipt = store.publish(owner, '1', data)
   assert.equal(createSnapshots().get(owner, receipt.id), undefined)
   const expired = createSnapshots(0)
@@ -199,14 +235,14 @@ test('页面快照复读复核来源、用户和根会话，拒绝撤权、过�
   })
   const address = server.address()
   assert.ok(address && typeof address === 'object')
-  const read = async (s = 'one') =>
-    (
-      await fetch(
-        'http://127.0.0.1:' + address.port + WORKSPACE_ROUTE + '/monitoring/' + receipt.id + '?session=' + s,
-      )
-    ).status
+  const url = 'http://127.0.0.1:' + address.port + WORKSPACE_ROUTE + '/monitoring/' + receipt.id
+  const read = async (s = 'one') => (await fetch(url + '?session=' + s)).status
   assert.equal(await read(), 200)
-  assert.equal(await read(), 200)
+  const firstPage = await (await fetch(url + '?session=one')).json()
+  assert.deepEqual(firstPage, { ...data, total: 2001, offset: 0, readings: data.readings.slice(0, 2000) })
+  const lastPage = await (await fetch(url + '?session=one&offset=2000')).json()
+  assert.deepEqual(lastPage, { ...data, total: 2001, offset: 2000, readings: [reading] })
+  assert.equal((await fetch(url + '?session=one&offset=2002')).status, 404)
   assert.equal(await read('two'), 404)
   assert.equal(await read('one&session=one'), 404)
   userId = 'b'

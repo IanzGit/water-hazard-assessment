@@ -7,7 +7,7 @@ import {
   matchesWorkspaceTask,
   type WorkspaceTaskRequest,
   type WorkspaceTaskReceipt,
-  type AssessmentSnapshot,
+  type AssessmentPageSnapshot,
   type MonitoringSnapshot,
 } from '../contracts.ts'
 
@@ -150,16 +150,16 @@ export async function submitWorkspaceTaskAndWaitForReceipt(
   })
 }
 
-export async function readSnapshot(receipt: WorkspaceTaskReceipt, signal: AbortSignal): Promise<AssessmentSnapshot | MonitoringSnapshot> {
+export async function readSnapshot(receipt: WorkspaceTaskReceipt, signal: AbortSignal): Promise<AssessmentPageSnapshot | MonitoringSnapshot> {
   if (receipt.job.mode === 'assessment') {
     const path = 'results/' + receipt.id
     const { job, session, assessment, hasMaps } = await fetchWorkspaceResource<
-      Pick<AssessmentSnapshot, 'job' | 'session' | 'assessment'> & { hasMaps: boolean }
+      Omit<AssessmentPageSnapshot, 'maps'> & { hasMaps: boolean }
     >(receipt.session, path, signal)
     if (!matchesWorkspaceTask(job, receipt.job) || session !== receipt.session || assessment.workfaceCode !== receipt.job.workface)
       throw Error('研判结果不匹配')
     const { maps } = hasMaps
-      ? await fetchWorkspaceResource<Pick<AssessmentSnapshot, 'maps'>>(receipt.session, path + '/maps', signal)
+      ? await fetchWorkspaceResource<Pick<AssessmentPageSnapshot, 'maps'>>(receipt.session, path + '/maps', signal)
       : { maps: null }
     if (hasMaps && (!maps || maps.workface !== assessment.workfaceCode || maps.version !== 3)) throw Error('研判图件不匹配')
     return {
@@ -169,22 +169,30 @@ export async function readSnapshot(receipt: WorkspaceTaskReceipt, signal: AbortS
       maps, // 已核对版本和工作面的独立图件，无图件时为空。
     }
   }
-  const readings: MonitoringSnapshot['readings'] = []
-  let expectedReadingCount: number | undefined
-  while (true) {
-    const page = await fetchWorkspaceResource<MonitoringSnapshot & { total: number }>(receipt.session, 'monitoring/' + receipt.id, signal, {
-      offset: String(readings.length),
-    })
-    if (!matchesWorkspaceTask(page.job, receipt.job)) throw Error('监测快照不匹配')
-    expectedReadingCount ??= page.total
-    if (!Number.isSafeInteger(page.total) || page.total !== expectedReadingCount) throw Error('监测快照记录数不一致')
-    readings.push(...page.readings)
-    if (readings.length === page.total) return {
-      job: page.job, // 与回执匹配的监测请求。
-      fetchedAt: page.fetchedAt, // 工作台显示的原始查询时间。
-      unit: page.unit, // 单点历史的统一单位，当前值模式为 null。
-      readings, // 已读全的监测记录，供主页和历史详情显示。
+  const readPage = (offset: number) => fetchWorkspaceResource<MonitoringSnapshot & { total: number; offset: number }>(
+    receipt.session, 'monitoring/' + receipt.id, signal, { offset: String(offset) },
+  )
+  const snapshot = await readPage(0)
+  if (!matchesWorkspaceTask(snapshot.job, receipt.job) || (receipt.job.mode === 'history') !== ('unit' in snapshot))
+    throw Error('监测快照不匹配')
+  const { job, fetchedAt, total } = snapshot
+  if (snapshot.offset !== 0 || !Number.isSafeInteger(total) || total < snapshot.readings.length) throw Error('监测快照不完整')
+  while (snapshot.readings.length < total) {
+    const offset = snapshot.readings.length
+    if (!offset) throw Error('监测快照不完整')
+    const page = await readPage(offset)
+    if (!matchesWorkspaceTask(page.job, job) || page.fetchedAt !== fetchedAt) throw Error('监测快照不匹配')
+    if (page.total !== total || page.offset !== offset || !page.readings.length || offset + page.readings.length > total)
+      throw Error('监测快照不完整')
+    if ('unit' in snapshot) {
+      if (!('unit' in page) || page.unit !== snapshot.unit) throw Error('历史监测单位不一致')
+      snapshot.readings.push(...page.readings)
+    } else {
+      if ('unit' in page) throw Error('监测快照不匹配')
+      snapshot.readings.push(...page.readings)
     }
-    if (!page.readings.length || readings.length > page.total) throw Error('监测快照不完整')
   }
+  return 'unit' in snapshot
+    ? { job: snapshot.job, fetchedAt, unit: snapshot.unit, readings: snapshot.readings }
+    : { job: snapshot.job, fetchedAt, readings: snapshot.readings }
 }

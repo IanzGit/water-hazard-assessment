@@ -3,8 +3,9 @@ import type { Execution, ToolCapability } from '../../../../shared/plugin-contra
 import { authorizeTool } from '../../../../shared/runtime/authorization.ts'
 import { saveToolResultOnce } from '../../../../shared/runtime/tools.ts'
 import {
-  ASSESSMENT_TOOL_NAME, WORKFACE_CODE_PATTERN, WARNING_NAMES, ASSESSMENT_SCORE_NAMES, MATRIX_SCORE_IDS, WATER_SOURCE_FORMULA, STATIC_ZONE_DEFINITIONS, GEOLOGY_TOOL_NAME,
-  type RoofWarningArgs, type RoofWaterAssessmentResult, type RoofWarningToolResult, type ComprehensiveAssessmentResult,
+  ASSESSMENT_TOOL_NAME, WORKFACE_CODE_PATTERN, WARNING_NAMES, ASSESSMENT_SCORE_NAMES, MATRIX_SCORE_IDS,
+  WATER_SOURCE_FORMULA, WATER_SOURCE_WEIGHTS_THOUSANDTHS, STATIC_ZONE_DEFINITIONS, GEOLOGY_TOOL_NAME,
+  type RoofWarningArgs, type RoofWaterAssessmentResult, type RoofWarningToolResult,
 } from '../contracts.ts'
 import type { RoofWarningSettings } from '../services/roof-water-warning/mine-data.ts'
 import { analyzeRoofWaterWarning } from '../services/roof-water-warning/index.ts'
@@ -77,7 +78,6 @@ export const roofWaterWarningTool = {
       answer: mapDeliveryWarning ? assessmentMarkdown + '\n\n' + mapDeliveryWarning : assessmentMarkdown, // 直接渲染到聊天的 Markdown。
       session, // 根会话标识，用于绑定聊天图件。
       roofMaps: chatMapTicket, // 聊天一次性领图票据，未发布时为空。
-      mapWarning: mapDeliveryWarning, // 聊天图件发布失败时的提示。
       receipt: workspaceReceipt, // 工作台的研判快照回执，未发布快照时为空。
     }
     const presentationMetadata = presentationMeta(args, toolResult)
@@ -113,18 +113,17 @@ export const roofWaterWarningTool = {
 
 const labels = { full: '完整评估', static: '仅静态评估', dynamic: '仅动态评估' }
 const clean = (text: string) => text.replace(/[\r\n|]/g, ' ').replace(/([\\*_[\]<>`])/g, '\\$1')
-const percent = (fraction: number) => (fraction * 100).toFixed(2) + '%'
 
 function renderAssessmentMarkdown(assessment: RoofWaterAssessmentResult): string {
   const { workfaceCode, assessmentScope, assessmentStatus, assessmentTime, staticAssessment, dynamicAssessment,
-    comprehensiveAssessment, waterloggedAreaAssessment, unavailableReason } = assessment
+    unavailableReason } = assessment
   if (unavailableReason) return `**无法评估**　${clean(unavailableReason)}缺项不代表无风险。`
   const lines = [`## ${clean(assessment.mineName ?? '')} · ${clean(workfaceCode)} 工作面顶板水害研判`,
     '', `**${labels[assessmentScope]} · ${assessmentStatus}**` + (assessmentTime ? `　研判时刻 ${assessmentTime}（北京时间）` : '')]
   if (assessmentStatus !== '完成') lines.push('', '缺项不代表无风险。')
-  if (comprehensiveAssessment) appendComprehensive(lines, comprehensiveAssessment)
+  appendComprehensive(lines, assessment)
   if (staticAssessment) {
-    const { partitionResults: { waterRichness, waterConductingChannel, staticHazard }, workfaceAreaM2, descriptions } = staticAssessment
+    const { partitionResults: { waterRichness, waterConductingChannel, staticHazard }, descriptions } = staticAssessment
     const rows = [
       { definition: STATIC_ZONE_DEFINITIONS.richness, title: '富水性 · 单位涌水量', mean: waterRichness.specificCapacity, precision: 6, partition: waterRichness },
       { definition: STATIC_ZONE_DEFINITIONS.channel, title: '导水通道 · 保护层余量', mean: waterConductingChannel.protectionMarginM, precision: 4, partition: waterConductingChannel },
@@ -137,21 +136,9 @@ function renderAssessmentMarkdown(assessment: RoofWaterAssessmentResult): string
       const grade = partition.grade === null ? '—' : `${partition.grade} 级 · ${definition.levels[partition.grade - 1]}`
       lines.push(`| ${title} | ${representativeValue} | ${grade} | ${clean(partition.unavailableReason ?? '')} |`)
     }
-    if (workfaceAreaM2 !== null) {
-      lines.push('', `工作面总面积 ${workfaceAreaM2.toFixed(2)} m²，以下各格为面积（m²）及占工作面比例。`,
-        '', '| 分区 | 1 级 | 2 级 | 3 级 | 4 级 | 5 级 |', '|---|---:|---:|---:|---:|---:|')
-      for (const { definition, partition } of rows) {
-        const areas = partition.areaByGradeM2?.map(area => area.toFixed(2) + '（' + percent(area / workfaceAreaM2) + '）')
-        lines.push(`| ${definition.title} | ${areas?.join(' | ') ?? '— | — | — | — | —'} |`)
-      }
-    }
     for (const description of [descriptions.waterRichness, descriptions.waterConductingChannel, descriptions.staticHazard]) {
       if (description) lines.push('', clean(description))
     }
-  }
-  if (waterloggedAreaAssessment?.distanceM != null && waterloggedAreaAssessment.warningGrade !== null) {
-    const { areaId, distanceM, warningGrade } = waterloggedAreaAssessment
-    lines.push('', `最近积水区 ${clean(areaId ?? '')}，距工作面设计范围 ${distanceM.toFixed(2)} m，${WARNING_NAMES[warningGrade]}。`)
   }
   if (dynamicAssessment) {
     const { rainfall3h, rainfall6h, rainfall12h, inflow, drainage, boreholeWaterLevel } = dynamicAssessment
@@ -166,13 +153,16 @@ function renderAssessmentMarkdown(assessment: RoofWaterAssessmentResult): string
     ]
     lines.push('', '### 动态评估', '')
     if (rows.every(row => row.amount === null)) lines.push('动态指标均无法评估。', '')
-    lines.push('| 指标 | 测点 | 代表值 | 判定 | 统计依据及缺项 |', '|---|---|---:|---|---|')
+    lines.push('| 指标 | 测点 | 代表值 | 判定等级 |', '|---|---|---:|---|')
     for (const { title, reading, amount, unit, grade } of rows) {
       const representativeValue = amount === null ? '—' : `${Number(amount.toFixed(6))} ${unit}`
-      const details = [reading.description, reading.unavailableReason].filter(Boolean).join('，')
-      lines.push(`| ${clean(title)} | ${clean(reading.pointCode ?? '—')} | ${representativeValue} | ${grade} | ${clean(details)} |`)
+      lines.push(`| ${clean(title)} | ${clean(reading.pointCode ?? '—')} | ${representativeValue} | ${grade} |`)
     }
-    lines.push('', '长观孔采用矿井暂行判据，正降幅表示水位下降。')
+    lines.push('', '#### 动态研判分析')
+    for (const { title, reading } of rows) {
+      const details = [reading.description, reading.unavailableReason].filter(Boolean).join(' ')
+      if (details) lines.push('', `**${clean(title)}**　${clean(details)}`)
+    }
   }
   return lines.join('\n')
 }
@@ -185,27 +175,37 @@ function warningGradeText(grade: number | null): string {
   return grade === null ? '—' : WARNING_NAMES[grade]
 }
 
-function appendComprehensive(lines: string[], assessment: ComprehensiveAssessmentResult): void {
-  const { emergencyRule, matrixResult, warningGrade, monitoringComposite, missingIndicators, uncheckedRules, description } = assessment
-  lines.push('', '### 工作面综合预警', '')
-  if (emergencyRule) {
-    lines.push(`**红色预警 · ${emergencyRule.id}**`, clean(description))
-  } else {
-    const { warningGrade: compositeGrade, minimumWarningGrade } = monitoringComposite
-    const monitoringStatus = compositeGrade !== null ? WARNING_NAMES[compositeGrade] :
-      minimumWarningGrade !== null ? '未确定，至少' + WARNING_NAMES[minimumWarningGrade] : '未确定'
-    lines.push('监测复合预警 ' + monitoringStatus + '。', '')
-    if (matrixResult && warningGrade !== null) {
-      lines.push(`**${WARNING_NAMES[warningGrade]}预警 · 乘积矩阵**`, description,
-        '', WATER_SOURCE_FORMULA, '', '| 评分项 | 分项等级 | 评分 | 用途 |', '|---|---|---:|---|')
-      for (const id of MATRIX_SCORE_IDS) {
-        const { originalGrade, score, role } = matrixResult.scores[id]
-        const gradeText = id === 'C4' || id === 'C5' ? WARNING_NAMES[originalGrade] : originalGrade + ' 级'
-        lines.push(`| ${id} ${ASSESSMENT_SCORE_NAMES[id]} | ${gradeText} | ${score} | ${role} |`)
-      }
-    } else lines.push(`**${description}**`)
-    if (uncheckedRules.length) lines.push('', `因缺项未能完整核查 ${uncheckedRules.join('、')}。`)
+function appendComprehensive(lines: string[], assessment: RoofWaterAssessmentResult): void {
+  const { comprehensiveAssessment, staticAssessment, dynamicAssessment, waterloggedAreaAssessment } = assessment
+  if (!comprehensiveAssessment) return
+  const { method, emergencyRuleId, matrixResult, warningGrade, monitoringComposite, missingIndicators, uncheckedRules, description } = comprehensiveAssessment
+  const methodLabel = method === 'emergency' ? emergencyRuleId : '乘积矩阵'
+  const heading = warningGrade === null ? '综合等级无法确定' : `${WARNING_NAMES[warningGrade]}预警 · ${methodLabel}`
+  lines.push('', '### 工作面综合预警 · 试算', '', `**${heading}**`, '', clean(description), '', '#### 综合预警依据')
+
+  const { warningGrade: compositeGrade, minimumWarningGrade } = monitoringComposite
+  const monitoringStatus = compositeGrade !== null ? WARNING_NAMES[compositeGrade] :
+    minimumWarningGrade !== null ? '等级未确定，至少为' + WARNING_NAMES[minimumWarningGrade] : '等级未确定'
+  lines.push('', '监测复合预警 ' + monitoringStatus + '。')
+  if (waterloggedAreaAssessment?.description) lines.push('', clean(waterloggedAreaAssessment.description))
+  if (matrixResult) {
+    const partitions = staticAssessment?.partitionResults
+    const originalGrades = {
+      C1: partitions?.waterRichness.grade ?? null,
+      C3: partitions?.staticHazard.grade ?? null,
+      C4: dynamicAssessment?.boreholeWaterLevel.warningGrade ?? null,
+      C5: waterloggedAreaAssessment?.warningGrade ?? null,
+      C6: partitions?.waterConductingChannel.grade ?? null,
+    }
+    lines.push('', WATER_SOURCE_FORMULA, '', '| 评分项 | 分项等级 | 评分 | 用途 |', '|---|---|---:|---|')
+    for (const id of MATRIX_SCORE_IDS) {
+      const originalGrade = originalGrades[id]
+      const gradeText = originalGrade === null ? '—' : id === 'C4' || id === 'C5' ? WARNING_NAMES[originalGrade] : originalGrade + ' 级'
+      const role = id === 'C6' ? '通道档位' : `S1 权重 ${(WATER_SOURCE_WEIGHTS_THOUSANDTHS[id] / 1000).toFixed(3)}`
+      lines.push(`| ${id} ${ASSESSMENT_SCORE_NAMES[id]} | ${gradeText} | ${matrixResult.scores[id]} | ${role} |`)
+    }
   }
+  if (uncheckedRules.length) lines.push('', `因缺项未能完整核查 ${uncheckedRules.join('、')}。`)
   if (missingIndicators.length) lines.push('', '综合评估缺项', '', ...missingIndicators.map(({ id, unavailableReason }) =>
     '- ' + ASSESSMENT_SCORE_NAMES[id] + '：' + clean(unavailableReason)))
 }

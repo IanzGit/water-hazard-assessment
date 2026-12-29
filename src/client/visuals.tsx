@@ -34,11 +34,11 @@ export function Icon({ name, size = 17 }: { name: keyof typeof paths; size?: num
   )
 }
 export function MineMap({
-  catalog: mineOverview,
+  mineOverview,
   select,
   open,
 }: {
-  catalog: MineOverview
+  mineOverview: MineOverview
   select: (face: string) => void
   open: (points: MonitoringStation[]) => void
 }) {
@@ -46,7 +46,9 @@ export function MineMap({
   const [view, setView] = useState({ scale: 1, x: 0, y: 0 })
   const drag = React.useRef<{ x: number; y: number; dx: number; dy: number } | null>(null)
   const moved = React.useRef(false)
-  const coords = mineOverview.mine.length ? mineOverview.mine : Object.values(mineOverview.faces).flat()
+  const { mineBoundary, workfaceBoundaries, selectedWorkfaceCode, registeredWorkfaceCodes, workfacesWithInvalidBoundaries,
+    waterloggedAreaBoundaries, boreholeMarkers, monitoringStations } = mineOverview
+  const coords = mineBoundary.length ? mineBoundary : Object.values(workfaceBoundaries).flat()
   if (!coords.length) return <section className="panel">暂无可用边界数据</section>
   function bounds(points: XY[]) {
     const xs = points.map((p) => p[0]),
@@ -58,15 +60,15 @@ export function MineMap({
   const project = ([x, y]: XY) => [(x - (xmax + xmin) / 2) * factor, ((ymax + ymin) / 2 - y) * factor]
   const points = (ring: XY[]) => ring.map((p) => project(p).join(',')).join(' ')
   const zoom = (by: number) => setView((v) => ({ ...v, scale: Math.min(40, Math.max(1, v.scale * by)) }))
-  const face = mineOverview.faces[mineOverview.current]
+  const selectedWorkfaceBoundary = workfaceBoundaries[selectedWorkfaceCode]
   function centerOnWorkface() {
-    if (!face) return
-    const [west, east, south, north] = bounds(face)
+    if (!selectedWorkfaceBoundary) return
+    const [west, east, south, north] = bounds(selectedWorkfaceBoundary)
     const [x, y] = project([(west + east) / 2, (south + north) / 2])
     setView({ x, y, scale: Math.min(30, 410 / (Math.max(east - west, north - south) * factor)) })
   }
   const stationsByCoordinate = new Map<string, MonitoringStation[]>()
-  for (const station of mineOverview.stations) {
+  for (const station of monitoringStations) {
     if (!station.xy) continue
     const coordinateKey = station.xy.join()
     const stationsAtCoordinate = stationsByCoordinate.get(coordinateKey)
@@ -79,7 +81,7 @@ export function MineMap({
     const coordinates = stationsByCoordinate.get(coordinateKey)?.[0].xy
     if (!coordinates) return []
     const [x, y] = project(coordinates)
-    return mineOverview.stations.filter((p) => {
+    return monitoringStations.filter((p) => {
       if (!p.xy) return false
       const [px, py] = project(p.xy)
       return Math.hypot(x - px, y - py) * zoomScale <= 12
@@ -93,7 +95,7 @@ export function MineMap({
           <Icon name="map" />
           井田水文一张图
         </h3>
-        <button className="link" disabled={!face} onClick={centerOnWorkface}>
+        <button className="link" disabled={!selectedWorkfaceBoundary} onClick={centerOnWorkface}>
           <Icon name="target" />
           定位工作面
         </button>
@@ -133,20 +135,20 @@ export function MineMap({
           }}
         >
           <polygon
-            points={points(mineOverview.mine)}
+            points={points(mineBoundary)}
             fill="#deeee9"
             fillOpacity=".68"
             stroke="#447e79"
             strokeWidth={1.8 / zoomScale}
           />
           {layers.faces &&
-            Object.entries(mineOverview.faces).map(([id, ring]) =>
-              mineOverview.unverified.includes(id) ? (
+            Object.entries(workfaceBoundaries).map(([id, ring]) =>
+              workfacesWithInvalidBoundaries.includes(id) ? (
                 <polyline
                   key={id}
                   data-face={id}
                   points={points(ring)}
-                  stroke={id === mineOverview.current ? '#a65410' : '#a88d61'}
+                  stroke={id === selectedWorkfaceCode ? '#a65410' : '#a88d61'}
                   strokeDasharray={4 / zoomScale}
                   fill="none"
                   strokeWidth={1.5 / zoomScale}
@@ -158,7 +160,7 @@ export function MineMap({
                   key={id}
                   data-face={id}
                   points={points(ring)}
-                  fill={id === mineOverview.current ? '#2879cc' : '#f9fcff'}
+                  fill={id === selectedWorkfaceCode ? '#2879cc' : '#f9fcff'}
                   stroke="#6591b5"
                   strokeWidth={1.1 / zoomScale}
                 >
@@ -167,7 +169,7 @@ export function MineMap({
               ),
             )}
           {layers.areas &&
-            Object.entries(mineOverview.areas).map(([id, ring]) => (
+            Object.entries(waterloggedAreaBoundaries).map(([id, ring]) => (
               <polygon
                 key={id}
                 points={points(ring)}
@@ -181,7 +183,7 @@ export function MineMap({
               </polygon>
             ))}
           {layers.holes &&
-            mineOverview.holes.map(({ name, xy }, i) => (
+            boreholeMarkers.map(({ name, xy }, i) => (
               <circle
                 key={i}
                 cx={project(xy)[0]}
@@ -225,10 +227,10 @@ export function MineMap({
           </button>
         </div>
         <div className="mapLabel">
-          {mineOverview.current} ·{' '}
-          {mineOverview.unverified.includes(mineOverview.current)
+          {selectedWorkfaceCode} ·{' '}
+          {workfacesWithInvalidBoundaries.includes(selectedWorkfaceCode)
             ? '边界待核实'
-            : mineOverview.registered.includes(mineOverview.current)
+            : registeredWorkfaceCodes.includes(selectedWorkfaceCode)
               ? '已登记'
               : '仅边界'}
         </div>

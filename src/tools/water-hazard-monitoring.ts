@@ -2,7 +2,7 @@ import { authorizeTool } from '../../../../shared/runtime/authorization.ts'
 import { saveToolResultOnce } from '../../../../shared/runtime/tools.ts'
 import type { Execution } from '../../../../shared/plugin-contract.ts'
 import { createMonitoringAccess, queryMonitoring, validateMonitoringQuery } from '../services/roof-water-warning/dynamic-assessment.ts'
-import { loadMineDataContext, loadMonitoringStationRows, type RoofWarningSettings } from '../services/roof-water-warning/mine-data.ts'
+import { loadMineDataContext, type RoofWarningSettings } from '../services/roof-water-warning/mine-data.ts'
 import { MONITORING_TOOL_NAME, type MonitoringToolResult, type MonitoringQuery } from '../contracts.ts'
 
 function presentationMeta(_: unknown, value: MonitoringToolResult) {
@@ -36,9 +36,8 @@ export const monitoringTool = {
     if (owner.appId !== config.appId || owner.sessionId !== session || session !== task)
       throw Error('仅支持本应用的根会话')
     const mineContext = await loadMineDataContext(config, exec.signal)
-    const stationCodes = (await loadMonitoringStationRows(mineContext)).map(row => row.fields.平台点号)
     const monitoringAccess = createMonitoringAccess(ctx, exec, MONITORING_TOOL_NAME)
-    const snapshot = await queryMonitoring(mineContext.mine, stationCodes, job, monitoringAccess.read, exec.signal)
+    const snapshot = await queryMonitoring(mineContext, job, monitoringAccess.read)
     await authorizeTool(ctx.shellRuntime, exec, MONITORING_TOOL_NAME)
     await monitoringAccess.authorizeSources()
     exec.signal.throwIfAborted()

@@ -3,7 +3,8 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { createRequire } from 'node:module'
 import { resolve, join } from 'node:path'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { build } from 'esbuild'
 import assert from 'node:assert/strict'
 import { tools } from '../../src/index.ts'
@@ -14,7 +15,7 @@ import {
   formatPlatformCalendarTime as stamp,
   resolveAssessmentTime,
 } from '../../src/services/roof-water-warning/dynamic-assessment.ts'
-import { GEOLOGY_TOOL_NAME, WORKSPACE_ROUTE } from '../../src/contracts.ts'
+import { GEOLOGY_TOOL_NAME, WARNING_NAMES, WORKSPACE_ROUTE } from '../../src/contracts.ts'
 
 const root = resolve(import.meta.dirname, '../..')
 const require = createRequire(
@@ -28,6 +29,8 @@ const owner = {
   tools: [GEOLOGY_TOOL_NAME, ...Object.values(tools).map((t) => t.capability.name)],
 }
 const config = { appId: owner.appId, pluginRoot: root }
+let assessmentConfig = config
+let omitBoreholeHistory = false
 const mine = await loadMineConfig(join(root, 'dist/mines.yaml'))
 const points = [mine.rainfall, mine.inflow, mine.drainage, mine.boreholes.Z6].map((p, i) => ({
   PointId: p.pointId,
@@ -55,6 +58,7 @@ function mock({ action, params }) {
       .filter((p) => params.pointIds.split(',').includes(String(p.PointId)))
       .map((p) => sample(p.PointId, current, [0, 12, 30000, 928.52][points.indexOf(p)]))
   const id = Number(params.pointIds)
+  if (omitBoreholeHistory && id === mine.boreholes.Z6.pointId) return []
   const start = Date.parse(params.startTime.replace(' ', 'T') + 'Z'),
     end = Date.parse(params.endTime.replace(' ', 'T') + 'Z')
   const rows = []
@@ -168,6 +172,11 @@ try {
     window.print = () => { document.documentElement.dataset.testPrintInvoked = 'true' }
   })
   const errors = []
+  const monitoringOffsets = []
+  page.on('request', request => {
+    const url = new URL(request.url())
+    if (url.pathname.startsWith(WORKSPACE_ROUTE + '/monitoring/')) monitoringOffsets.push(url.searchParams.get('offset'))
+  })
   page.on('pageerror', (e) => {
     console.error(e)
     errors.push(e.message)
@@ -183,7 +192,7 @@ try {
       signal: new AbortController().signal,
       agent: { session: { seq: turn }, ctx: { tools: { get: () => true } } },
     }
-    const value = await tool.execute(ctx, config, args, exec)
+    const value = await tool.execute(ctx, assessmentConfig, args, exec)
     assert.deepEqual(savedResults.at(-1).value, value)
     if (value.roofMaps) {
       assessmentDelivery = value
@@ -193,6 +202,15 @@ try {
     } else {
       assert.ok(value.source.requests.length)
       assert.equal('readings' in value, false)
+      const snapshot = snapshots.get(owner, value.receipt.id)
+      assert.deepEqual(snapshot.job, args)
+      if (args.mode === 'current') {
+        assert.deepEqual(Object.keys(snapshot).sort(), ['fetchedAt', 'job', 'readings'])
+        assert.deepEqual(Object.keys(snapshot.readings[0]).sort(), ['code', 'status', 'time', 'unit', 'value'])
+      } else {
+        assert.equal(snapshot.unit, 'm')
+        assert.deepEqual(Object.keys(snapshot.readings[0]).sort(), ['status', 'time', 'value'])
+      }
     }
     return { meta: tool.presentationMeta(args, value), run: turn, toolName: tool.capability.name, args }
   })
@@ -209,6 +227,10 @@ try {
   assert.ok(await page.getByRole('button', { name: '开始研判' }).isDisabled())
   await page.getByLabel('选择工作面').selectOption('I040206')
   await page.getByText('保护对象', { exact: false }).waitFor()
+  await page.locator('.coal svg').waitFor()
+  await page.locator('.coal').click()
+  await page.locator('dialog').getByRole('columnheader', { name: '回采进尺(m)' }).waitFor()
+  await click('关闭')
   await click('刷新')
   await page.getByText('查询于', { exact: false }).waitFor()
   assert.ok(await page.locator('.coal').evaluate((e) => e.scrollHeight <= e.clientHeight + 1))
@@ -222,13 +244,16 @@ try {
     await click(label)
     if (label === '自定义') {
       await page.getByLabel('查询开始').fill('2025-06-01T00:00')
-      await page.getByLabel('查询结束').fill('2025-06-02T00:00')
+      await page.getByLabel('查询结束').fill('2025-09-01T00:00')
       await page.getByLabel('采样类型').selectOption('hourly')
     }
+    const previousPages = monitoringOffsets.length
     await click('查询历史')
     await page.locator('dialog table').waitFor()
-    const count = label === '近7天' ? 168 : label === '近30天' ? 720 : 24
+    const count = label === '近7天' ? 168 : label === '近30天' ? 720 : 2208
     await page.getByText('共 ' + count + ' 条', { exact: true }).waitFor()
+    await page.locator('dialog').getByRole('columnheader', { name: '读数（m）' }).waitFor()
+    assert.deepEqual(monitoringOffsets.slice(previousPages), label === '自定义' ? ['0', '2000'] : ['0'])
   }
   await click('关闭')
   await page.locator('[data-point]').filter({ hasText: 'J3' }).click()
@@ -243,16 +268,107 @@ try {
   await click('开始研判')
   await page.locator('.overview').waitFor()
   const requestCountAfterAssessment = monitoringRequestCount
+  const resultPath = WORKSPACE_ROUTE + '/results/' + assessmentDelivery.receipt.id + '?session=root'
+  const pageResult = await (await page.request.get(origin + resultPath)).json()
+  const { sources, ...fullAssessment } = assessmentDelivery.assessment
+  assert.ok(sources.spatialFiles.every(file => file.sha256.length === 64))
+  assert.ok(sources.monitoringSources.requests.length)
+  assert.deepEqual(pageResult.assessment, {
+    ...fullAssessment,
+    sources: {
+      configurationRevision: sources.configurationRevision,
+      spatialFileNames: sources.spatialFiles.map(({ file }) => file.split(/[\\/]/).at(-1)),
+      hasMonitoringSource: true,
+    },
+  })
+  assert.ok(assessmentDelivery.answer.includes(fullAssessment.waterloggedAreaAssessment.description))
+  const staticDescriptions = Object.values(assessmentDelivery.assessment.staticAssessment.descriptions)
+  const areaStatistics = /工作面总?面积|分区面积|占工作面比例|m²/
+  async function checkStaticPresentation(container) {
+    const analysis = container.locator('details[open]').filter({ hasText: '静态研判分析' })
+    await analysis.waitFor()
+    assert.deepEqual(await analysis.locator('p').allTextContents(), staticDescriptions)
+    assert.doesNotMatch(await container.innerText(), areaStatistics)
+  }
   const overviewConclusion = await page.locator('.overview .summary').innerText()
+  async function checkComprehensivePresentation(container, assessment) {
+    const result = assessment.comprehensiveAssessment
+    const summary = container.locator('.summary')
+    assert.equal(await container.locator('.comprehensiveConclusion').innerText(), result.description)
+    assert.match(await summary.innerText(), result.warningGrade === null ? /等级未确定/ : new RegExp(WARNING_NAMES[result.warningGrade] + '预警'))
+    assert.ok((await summary.innerText()).includes(assessment.assessmentStatus))
+    if (result.warningGrade === null) assert.equal(await summary.locator('b[class^="risk"]').count(), 0)
+    const evidence = container.locator('details').filter({ hasText: '综合预警依据' })
+    const evidenceText = await evidence.textContent()
+    assert.match(evidenceText, /监测复合预警/)
+    const distanceM = assessment.waterloggedAreaAssessment.distanceM
+    assert.ok(evidenceText.includes(distanceM.toFixed(2) + ' m'))
+    assert.ok(evidenceText.includes(assessment.waterloggedAreaAssessment.description))
+    for (const rule of result.uncheckedRules) assert.ok(evidenceText.includes(rule))
+    for (const indicator of result.missingIndicators) assert.ok((await container.textContent()).includes(indicator.unavailableReason))
+    const scores = evidence.locator('table')
+    if (!result.matrixResult) {
+      assert.equal(await scores.count(), 0)
+      assert.doesNotMatch(await summary.innerText(), /综合风险评分/)
+      return
+    }
+    assert.match(await summary.innerText(), /乘积矩阵.*综合风险评分/s)
+    assert.ok((await summary.innerText()).includes(result.matrixResult.comprehensiveRiskScore + ' 分'))
+    const rows = await scores.locator('tbody tr').evaluateAll(items => items.map(row => Array.from(row.cells, cell => cell.textContent)))
+    assert.deepEqual(rows.map(row => row[0].split(' ')[0]), ['C1', 'C3', 'C4', 'C5', 'C6'])
+    const { waterRichness, staticHazard, waterConductingChannel } = assessment.staticAssessment.partitionResults
+    assert.deepEqual(rows.map(row => row[1]), [waterRichness.grade + ' 级', staticHazard.grade + ' 级',
+      WARNING_NAMES[assessment.dynamicAssessment.boreholeWaterLevel.warningGrade],
+      WARNING_NAMES[assessment.waterloggedAreaAssessment.warningGrade], waterConductingChannel.grade + ' 级'])
+    assert.deepEqual(rows.map(row => row[2]), Object.values(result.matrixResult.scores).map(String))
+    assert.deepEqual(rows.map(row => row[3]), ['S1 权重 0.067', 'S1 权重 0.144', 'S1 权重 0.067', 'S1 权重 0.144', '通道档位'])
+  }
+  const emergency = assessmentDelivery.assessment
+  assert.equal(await page.locator('.overview .summary > div').count(), 3)
   assert.match(overviewConclusion, /红色预警/)
   assert.match(overviewConclusion, /紧急规则 R1/)
   assert.match(assessmentDelivery.answer, /红色预警 · R1/)
+  assert.ok(assessmentDelivery.answer.includes(emergency.comprehensiveAssessment.description))
+  await checkComprehensivePresentation(page.locator('.resultPage'), emergency)
+  assert.doesNotMatch(assessmentDelivery.answer, areaStatistics)
+  for (const description of staticDescriptions) assert.ok(description && assessmentDelivery.answer.includes(description))
   assert.ok(overviewConclusion.includes(assessmentDelivery.assessment.assessmentStatus))
+  await checkStaticPresentation(page.locator('.resultPage'))
+  const dynamicIndicators = Object.values(assessmentDelivery.assessment.dynamicAssessment)
+  const overviewDynamicTable = page.getByRole('table').filter({ hasText: '动态指标' })
+  const overviewDynamicRows = await overviewDynamicTable.locator('tbody tr').allTextContents()
+  assert.equal(overviewDynamicRows.length, 6)
+  async function checkDynamicPresentation(container) {
+    const table = container.getByRole('table').filter({ hasText: '动态指标' })
+    assert.deepEqual(await table.getByRole('columnheader').allTextContents(), ['动态指标', '代表值', '判定等级'])
+    assert.deepEqual(await table.locator('tbody tr').allTextContents(), overviewDynamicRows)
+    const analysis = container.locator('details[open]').filter({ hasText: '动态研判分析' })
+    const texts = await analysis.locator('p').allTextContents()
+    assert.equal(texts.length, 6)
+    for (const [index, { description, unavailableReason }] of dynamicIndicators.entries()) {
+      if (description) assert.ok(texts[index].includes(description))
+      if (unavailableReason) assert.ok(texts[index].includes(unavailableReason))
+    }
+  }
+  const chatAnalysis = assessmentDelivery.answer.split('#### 动态研判分析')[1]
+  for (const { description, unavailableReason } of dynamicIndicators) {
+    if (description) assert.ok(chatAnalysis.includes(description))
+    if (unavailableReason) assert.ok(chatAnalysis.includes(unavailableReason))
+  }
+  await page.getByText('动态研判分析', { exact: true }).click()
+  await checkDynamicPresentation(page.locator('.resultPage'))
+  for (const [kind, name] of [['richness', '富水性'], ['channel', '导水通道'], ['hazard', '静态危险性']]) {
+    await click(name + '分区图')
+    await page.locator(`canvas[data-roof-map="${kind}"]`).waitFor()
+  }
   await shot('overview')
   await click('分析报告')
   await page.locator('article canvas').first().waitFor()
   assert.equal(await page.locator('article canvas').count(), 3)
   assert.equal(await page.locator('article .summary').innerText(), overviewConclusion)
+  await checkComprehensivePresentation(page.locator('article'), emergency)
+  await checkStaticPresentation(page.locator('article'))
+  await checkDynamicPresentation(page.locator('article'))
   const headerTop = (await page.locator('.resultPage header').boundingBox()).y
   await page.locator('.reportScroll').evaluate(element => { element.scrollTop = 450 })
   assert.ok(await page.locator('.reportScroll').evaluate(element => element.scrollTop > 0))
@@ -274,16 +390,25 @@ try {
   await offline.setContent(html)
   assert.ok(await offline.evaluate(() => Array.from(document.images).every((i) => i.naturalWidth > 0)))
   assert.equal(await offline.locator('article .summary').innerText(), overviewConclusion)
+  await checkComprehensivePresentation(offline.locator('article'), emergency)
+  await checkStaticPresentation(offline.locator('article'))
+  await checkDynamicPresentation(offline.locator('article'))
   const pdf = await offline.pdf({ format: 'A4', printBackground: true })
   assert.ok(pdf.length > 10000)
   if (process.env.WH_PREVIEW)
     await offline.pdf({ path: join(process.env.WH_PREVIEW, 'report.pdf'), format: 'A4', printBackground: true })
   await click('打印 / 保存 PDF')
-  const printFrame = page.frameLocator('iframe[title="研判报告打印"]')
+  const printIframe = 'iframe[title="研判报告打印"]'
+  const printFrame = page.frameLocator(printIframe)
+  const closePrint = () => page.locator(printIframe).evaluate(frame => frame.contentWindow.dispatchEvent(new Event('afterprint')))
   await printFrame.locator('html[data-test-print-invoked]').waitFor({ state: 'attached' })
   assert.equal(await printFrame.locator('article .summary').innerText(), overviewConclusion)
   assert.equal(await printFrame.locator('figure img').count(), 3)
   assert.equal(await printFrame.locator('details[open]').count(), 3)
+  await checkComprehensivePresentation(printFrame.locator('article'), emergency)
+  await checkStaticPresentation(printFrame.locator('article'))
+  await checkDynamicPresentation(printFrame.locator('article'))
+  await closePrint()
   geologyDenied = true
   const snapshotPath = WORKSPACE_ROUTE + '/results/' + assessmentDelivery.receipt.id
   for (const path of [snapshotPath, snapshotPath + '/maps']) {
@@ -307,9 +432,50 @@ try {
   await shot('mobile')
   assert.ok(await page.locator('.wh').evaluate((e) => e.scrollWidth <= e.clientWidth))
   await click('查看本次结果')
+  await checkStaticPresentation(page.locator('.resultPage'))
+  assert.ok(await page.locator('.overview .summary').evaluate(element => element.scrollWidth <= element.clientWidth))
   await click('分析报告')
   assert.ok(await page.locator('.wh').evaluate(element => element.scrollWidth <= element.clientWidth))
   assert.ok(await page.locator('.reportScroll').evaluate(element => element.scrollWidth <= element.clientWidth))
+
+  // 用独立试算配置降低 C3 和 C6，分别验收矩阵与 C4 缺项路径。
+  const fixtureDir = await mkdtemp(join(tmpdir(), 'roof-comprehensive-browser-'))
+  const mineCatalogFile = join(fixtureDir, 'mines.yaml')
+  try {
+    const original = await readFile(join(root, 'dist/mines.yaml'), 'utf8')
+    const fixture = original.replace('spacingM: 4.93', 'spacingM: 300')
+    assert.notEqual(fixture, original)
+    await writeFile(mineCatalogFile, fixture, 'utf8')
+    assessmentConfig = { ...config, mineCatalogFile }
+    for (const method of ['matrix', 'unavailable']) {
+      omitBoreholeHistory = method === 'unavailable'
+      await click('返回首页')
+      await click('开始研判')
+      await page.locator('.overview').waitFor()
+      const assessment = assessmentDelivery.assessment
+      assert.equal(assessment.comprehensiveAssessment.method, method)
+      assert.ok(assessmentDelivery.answer.includes(assessment.comprehensiveAssessment.description))
+      assert.equal(/\| 评分项 \|/.test(assessmentDelivery.answer), method === 'matrix')
+      await page.getByText('综合预警依据', { exact: true }).click()
+      await checkComprehensivePresentation(page.locator('.resultPage'), assessment)
+      assert.ok(await page.locator('.overview .summary').evaluate(element => element.scrollWidth <= element.clientWidth))
+      await click('分析报告')
+      await checkComprehensivePresentation(page.locator('article'), assessment)
+      const downloaded = page.waitForEvent('download')
+      await click('下载 HTML')
+      await offline.setContent(await readFile(await (await downloaded).path(), 'utf8'))
+      await checkComprehensivePresentation(offline.locator('article'), assessment)
+      assert.ok((await offline.pdf({ format: 'A4', printBackground: true })).length > 10000)
+      await click('打印 / 保存 PDF')
+      await printFrame.locator('html[data-test-print-invoked]').waitFor({ state: 'attached' })
+      await checkComprehensivePresentation(printFrame.locator('article'), assessment)
+      await closePrint()
+    }
+  } finally {
+    await rm(mineCatalogFile, { force: true })
+    await rmdir(fixtureDir)
+  }
+
   await page.evaluate(() => window.switchSession())
   await page.getByText('尚未获取', { exact: false }).waitFor()
   assert.equal(await page.locator('.overview').count(), 0)
