@@ -1,3 +1,6 @@
+import { workspaceRoute } from './services/workspace/contracts.ts'
+import { createSnapshots, workspaceHandler } from './services/workspace/resources.ts'
+import type { RoofWarningSettings } from './services/roof-water-warning/index.ts'
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { resourceAccess } from '@dsh-industry/analysis-runtime'
@@ -73,9 +76,12 @@ export function roofMapsHandler(
 
 export const name = 'coal-water-hazard-assessment'
 export const inject = ['webServer', 'shellRuntime']
-export function apply(ctx: any, config: { appId: string }) {
+export function apply(ctx: any, config: RoofWarningSettings) {
   const pending = createRoofMapsStore()
-  ctx.provide('coalWaterHazard', { roofMaps: pending })
+  const snapshots = createSnapshots()
+  ctx.provide('coalWaterHazard', { roofMaps: pending, snapshots })
+  const workspace = workspaceHandler(resourceAccess(ctx), ctx.shellRuntime, config, snapshots)
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: workspaceRoute, handler: workspace }))
   const handler = roofMapsHandler(resourceAccess(ctx), ctx.shellRuntime, config.appId, pending)
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROOF_MAPS_ROUTE, handler }))
 }

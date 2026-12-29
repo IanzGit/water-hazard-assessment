@@ -35,7 +35,8 @@ export type StaticResult = {
 }
 
 type SpatialValue<T> = { value: T; reason?: never } | { value?: never; reason: string }
-export type BoreholeSelection = SpatialValue<{ id: string; distanceM: number }>
+type LocatedBorehole = { id: string; distanceM: number; skippedIds?: string[] }
+export type BoreholeSelection = SpatialValue<LocatedBorehole>
 export type WaterloggedDistance = SpatialValue<{ id: string; distanceM: number }>
 
 function spatialIssue(error: unknown, signal: AbortSignal) {
@@ -82,14 +83,27 @@ export async function selectNearestBorehole(mine: MineCatalog, spatial: SpatialD
   return spatial.read(async () => {
     const rows = await spatial.csv(mine.monitoringCoordinatesFile, '水文监测点坐标', ['平台点号', 'X', 'Y'])
     // 平台点号对应 Code。同距按孔号排序，富水性样点和水位数据均不参与选孔。
-    const distances = ids.map(id => {
+    const skippedIds: string[] = []
+    let nearest: LocatedBorehole | undefined
+    for (const id of ids) {
       const { code } = fields(holes[id])
       const matches = rows.filter(row => row.fields.平台点号 && row.fields.平台点号 === code)
-      if (matches.length !== 1) throw new Error('长观孔 ' + id + ' 缺少唯一的监测点坐标')
-      const point = parseCoordinates(matches[0], 'X', 'Y')
-      return { id, distanceM: pointToPolygonDistanceM(point, faceBoundary) }
-    })
-    return distances.reduce((nearest, hole) => hole.distanceM < nearest.distanceM ? hole : nearest)
+      if (matches.length !== 1) {
+        skippedIds.push(id)
+        continue
+      }
+      let point: XY
+      try {
+        point = parseCoordinates(matches[0], 'X', 'Y')
+      } catch {
+        skippedIds.push(id)
+        continue
+      }
+      const distanceM = pointToPolygonDistanceM(point, faceBoundary)
+      if (!nearest || distanceM < nearest.distanceM) nearest = { id, distanceM }
+    }
+    if (!nearest) throw new Error('候选长观孔均缺少唯一有效的监测点坐标')
+    return skippedIds.length ? { ...nearest, skippedIds } : nearest
   })
 }
 
@@ -251,7 +265,7 @@ export async function analyzeStaticWaterHazard(
 
 // CSV 与坐标规范化
 
-function parseCsvRows(csvText: string, file: string, requiredColumns: string[]): CsvRow[] {
+export function parseCsvRows(csvText: string, file: string, requiredColumns: string[]): CsvRow[] {
   const content = csvText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
   const token = /(?:"((?:[^"]|"")*)"|([^",\n]*))([,\n]|$)/y
   const records: { line: number; values: string[] }[] = []
@@ -295,7 +309,7 @@ function parseCoordinates(row: CsvRow, eastColumn: string, northColumn: string):
   return [parseCsvNumber(row, eastColumn), parseCsvNumber(row, northColumn)]
 }
 
-function parseBoundary(rows: CsvRow[], sequenceColumn: string): XY[] {
+export function parseBoundary(rows: CsvRow[], sequenceColumn: string): XY[] {
   const vertices = rows.map(row => ({ seq: parseCsvNumber(row, sequenceColumn), point: parseCoordinates(row, 'X', 'Y') }))
     .sort((a, b) => a.seq - b.seq)
   if (vertices.some(({ seq }, index) => !Number.isSafeInteger(seq) || seq < 1 || seq === vertices[index - 1]?.seq)) {
@@ -304,7 +318,7 @@ function parseBoundary(rows: CsvRow[], sequenceColumn: string): XY[] {
   return validateBoundary(vertices.map(({ point }) => point))
 }
 
-function parseWaterloggedRing(id: string, rows: CsvRow[]): XY[] {
+export function parseWaterloggedRing(id: string, rows: CsvRow[]): XY[] {
   if (rows.length !== 1) throw new Error('积水区 ' + id + ' 重复登记')
   const rings: unknown = JSON.parse(rows[0].fields.边界坐标)
   if (!Array.isArray(rings) || rings.length !== 1 || !Array.isArray(rings[0]) ||

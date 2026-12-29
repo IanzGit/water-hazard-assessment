@@ -1,8 +1,9 @@
+import type { Receipt } from '../workspace/contracts.ts'
 import { isAbsolute, join } from 'node:path'
 import type { Execution } from '../../../../../shared/plugin-contract.ts'
 import { authorizeTool } from '../../../../../shared/runtime/authorization.ts'
 import { saveToolResultOnce } from '../../../../../shared/runtime/tools.ts'
-import { DEPLOYED_STATIC_CSV_DIR, DEPLOYED_MINE_CATALOG_FILE, MINE_ID_PATTERN } from './config.ts'
+import { DEPLOYED_STATIC_CSV_DIR, DEPLOYED_MINE_CATALOG_FILE, MINE_ID_PATTERN, type RoofMapsDto } from './config.ts'
 import { loadMineCatalog, findAssessmentTarget } from './mine-catalog.ts'
 import {
   analyzeStaticWaterHazard, loadAssessmentSpatialData, measureWaterloggedDistance, selectNearestBorehole,
@@ -39,6 +40,7 @@ export type RoofWarningResult = {
   comprehensive?: ComprehensiveResult
   spatialSources?: StaticResult['sources']
   monitoringSource?: ReturnType<ReturnType<typeof createMonitoringAccess>['buildSource']>
+  receipt?: Receipt
   roofMaps?: string
   mapWarning?: string
 }
@@ -51,7 +53,7 @@ export async function analyzeRoofWaterWarning(
   const { signal } = exec
   const authorize = () => authorizeTool(ctx.shellRuntime, exec, delivery.tool)
   const owner = await authorize()
-  const { session } = ctx.analysis.taskIdentity(exec.agent)
+  const { session, run, task } = ctx.analysis.taskIdentity(exec.agent)
   if (owner.appId !== config.appId || session !== owner.sessionId) throw new Error('水害工具应用或根会话不匹配')
   const { scope = 'full' } = args
   const { workface } = args
@@ -59,10 +61,18 @@ export async function analyzeRoofWaterWarning(
   const result: RoofWarningResult = { session, workface, scope, status: '无法评估', answer: '' }
   if (time !== undefined) result.assessmentTime = formatPlatformCalendarTime(time)
 
-  async function deliver(message?: string) {
+  async function deliver(message?: string, maps?: RoofMapsDto) {
     await authorize()
     signal.throwIfAborted()
     result.answer = message ? `**无法评估**　${message}缺项不代表无风险。` : buildAnswer(result)
+    // 页面复读与聊天的一次性取图隔离。历史复盘和子任务不作为当前页面的回执。
+    if (!message && scope === 'full' && args.assessment_time === undefined &&
+        task === session && ctx.coalWaterHazard.snapshots) {
+      const { roofMaps: _chat, ...view } = result
+      result.receipt = ctx.coalWaterHazard.snapshots.publish(owner, run, {
+        job: { mode: 'assessment', workface }, result: view, maps,
+      })
+    }
     await saveToolResultOnce(ctx.analysis, { ...exec, name: delivery.tool }, result, delivery.presentationMeta(result))
     return result
   }
@@ -97,11 +107,12 @@ export async function analyzeRoofWaterWarning(
     const borehole = await selectNearestBorehole(mine, spatial)
     try {
       const access = createMonitoringAccess(ctx, exec, delivery.tool)
-      result.dynamic = await analyzeDynamicWarnings(access.read, mine, workface, borehole, time, signal)
+      const currentAssessment = time === resolveAssessmentTime(undefined, startedAt)
+      result.dynamic = await analyzeDynamicWarnings(access.read, mine, borehole, time, signal, currentAssessment)
       return { access, borehole }
     } catch {
       signal.throwIfAborted()
-      result.dynamic = unavailableMonitoring(mine, workface, borehole, '动态数据服务不可用')
+      result.dynamic = unavailableMonitoring(mine, borehole, '动态数据服务不可用')
     }
   }
 
@@ -123,7 +134,7 @@ export async function analyzeRoofWaterWarning(
       result.monitoringSource = monitoring.access.buildSource()
     } catch {
       signal.throwIfAborted()
-      result.dynamic = unavailableMonitoring(mine, workface, monitoring.borehole, '动态来源未获授权')
+      result.dynamic = unavailableMonitoring(mine, monitoring.borehole, '动态来源未获授权')
     }
   }
   if (distance) {
@@ -134,18 +145,18 @@ export async function analyzeRoofWaterWarning(
       return { grade: item.grade, value: item.value, reason: item.evidence }
     }
     result.comprehensive = assessComprehensive({
-      C1: richness, C2: monitorInput('pressure'), C3: hazard, C4: monitorInput('borehole'),
+      C1: richness, C3: hazard, C4: monitorInput('borehole'),
       C5: distance.value ? { grade: distanceWarningGrade(distance.value.distanceM) } : { reason: distance.reason },
       C6: channel, inflow: monitorInput('inflow'),
     })
   }
   const completed = [
     ...(result.static?.indicators.map(item => item.value !== undefined) ?? []),
-    ...(result.dynamic?.map(item => item.metric === 'pressure' ? item.grade !== undefined : item.value !== undefined) ?? []),
+    ...(result.dynamic?.map(item => item.value !== undefined) ?? []),
     ...(result.comprehensive ? [Boolean(result.distance?.value), result.comprehensive.method !== 'unavailable'] : []),
   ]
   result.status = !completed.some(Boolean) ? '无法评估' : completed.every(Boolean) ? '完成' : '部分完成'
-  return deliver()
+  return deliver(undefined, maps)
 }
 
 const indicatorNames = { richness: '富水性 · 单位涌水量', channel: '导水通道 · 保护层余量', hazard: '静态危险性指数' }
@@ -193,7 +204,7 @@ function buildAnswer(result: RoofWarningResult) {
         item.rainBand ? warningNames[item.rainBand] + '雨量条件' : item.rainBand === 0 ? '未达雨量阈值' : '—'
       lines.push(`| ${clean(item.title)} | ${clean(item.pointName || '—')} | ${value} | ${grade} | ${clean(item.evidence)} |`)
     }
-    lines.push('', '降雨只判定雨量条件，持续性需人工确认。长观孔采用矿井暂行判据，正降幅表示水位下降。')
+    lines.push('', '长观孔采用矿井暂行判据，正降幅表示水位下降。')
   }
   return lines.join('\n')
 }

@@ -1,3 +1,4 @@
+import { assessName } from '../services/workspace/contracts.ts'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { Execution, ToolCapability } from '../../../../shared/plugin-contract.ts'
 import {
@@ -7,7 +8,7 @@ import { WORKFACE_CODE_PATTERN } from '../services/roof-water-warning/config.ts'
 
 const capability = {
   id: 'coal.water-hazard-assessment.analyze_roof_water_warning',
-  name: 'analyze_roof_water_warning',
+  name: assessName,
   title: '顶板水害研判',
   description: '对本矿一个登记工作面开展顶板水害研判。默认完整评估，交付静态、动态及综合预警结论。支持仅静态或仅动态。',
   inputSchema: {
@@ -23,8 +24,11 @@ const capability = {
   },
 } satisfies ToolCapability
 
-function presentationMeta(_: unknown, { session, roofMaps }: RoofWarningResult) {
-  return roofMaps ? { coalWaterHazard: { session, roofMaps } } : {}
+function presentationMeta(_: unknown, { session, roofMaps, receipt }: RoofWarningResult) {
+  return {
+    ...(roofMaps ? { coalWaterHazard: { session, roofMaps } } : {}),
+    ...(receipt ? { waterWorkspace: receipt } : {}),
+  }
 }
 
 export const roofWaterWarningTool = {

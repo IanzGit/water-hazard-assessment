@@ -18,8 +18,6 @@ const config = {
 const args = { workface, assessment_time: '2025-06-15 14:35:00' }
 const point = { UnitId: 10001, SubSysId: 1025, PointId: 18415640, Code: '64018101860205MN050226000004WaterLevel',
   Name: 'Z6 监测孔', ValueTypeId: 12001, Unit: 'm' }
-const pressure = { ...point, PointId:77, Code:'TEST-PRESSURE', Name:'模拟水压', ValueTypeId:10502, Unit:'MPa' }
-const pressureBinding = "pressure: { pointId: 77, code: TEST-PRESSURE, thresholds: { unit: MPa, blue: 2, yellow: 3, orange: 4, red: 5 } }"
 
 async function configured(t: TestContext, customize = (yaml: string) => yaml) {
   const root = await mkdtemp(resolve(tmpdir(),'roof-monitor-'))
@@ -80,8 +78,8 @@ test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，�
   assert.ok(result.assessmentTime)
   assert.equal(result.status,'部分完成')
   assert.equal(result.static?.indicators.length,3)
-  assert.equal(result.dynamic?.length,7)
-  assert.equal(result.monitoringSource?.requests.length,32)
+  assert.equal(result.dynamic?.length,6)
+  assert.equal(result.monitoringSource?.requests.length,2)
   assert.equal(result.dynamic?.find(i => i.metric === 'borehole')?.value,0.5)
   assert.equal(result.static && 'mapData' in result.static,false)
   assert.equal(result.comprehensive?.method,'emergency')
@@ -138,7 +136,7 @@ test('仅动态只用选孔所需空间资料，Z6 成果保留，同一任务�
   assert.ok(result.spatialSources?.some(i => i.file.includes('水文监测点坐标')))
   assert.ok(result.spatialSources?.every(i => !i.file.includes('煤厚') && !i.file.includes('单位涌水量')))
   assert.equal(result.status,'部分完成')
-  assert.equal(result.monitoringSource?.requests.length,32)
+  assert.equal(result.monitoringSource?.requests.length,2)
   assert.ok(result.monitoringSource?.requests.every(r => r.complete))
   assert.match(result.answer,/Z6 监测孔/)
   assert.match(result.answer,/无法评级/)
@@ -193,10 +191,8 @@ test('无原始资料时无法评估，默认按启动时刻执行完整评估',
   assert.match(result.answer,/动态指标均无法评估/)
 })
 
-test('完整模拟接入取得七个动态数值，基线不足仅影响水位等级，缺一个雨量窗口则部分完成', async t => {
-  const settings = await configured(t,yaml => yaml
-    .replace('intervalMinutes: null','intervalMinutes: 10').replace('hourlyMeanTime: null','hourlyMeanTime: start')
-    .replace('beijingDayTotal: null','beijingDayTotal: true').replace('pressure: null',pressureBinding))
+test('动态交付六个数值，基线不足仅影响水位等级，缺一个雨量窗口则部分完成', async t => {
+  const settings = await configured(t)
   const f = fixture()
   const api = f.ctx.coalApplication.services.forPlugin()
   const original = api.call
@@ -204,39 +200,60 @@ test('完整模拟接入取得七个动态数值，基线不足仅影响水位�
   const mock = (PointId:number,Code:string,ValueTypeId:number,Unit:string) =>
     ({ ...point,PointId,Code,ValueTypeId,Unit,IsSum:1,Name:Unit })
   let gap = false
+  let dry = false
   api.call = async (service,version,op,query) => {
     const { params,action } = query.arguments
     if (action === 'water-point-definitions') return { source:{ complete:true }, rows:[
-      point,pressure,mock(18415652,'64018101860205LJ050100100002',18532,'mm'),
+      point,{ ...mock(18415652,'64018101860205LJ050100100002',18532,'mm/min'), IsSum:false },
       mock(18415659,'64018101860205MN050300400501',10501,'m³/min'),
       mock(18415654,'64018101860205LJ050400200302',10501,'m³'),
     ] }
     const PointId = Number(params.pointIds)
     if (PointId === point.PointId) return original(service,version,op,query)
+    if (PointId === 18415652) {
+      if (action === 'water-point-realtime') return { source:{ complete:true }, rows:dry ? [{
+        PointId, ValueTime:'2025-06-15 14:34:30', Value:0, ValueValid:1, DevStatusId:110, ValueStatusId:1,
+      }] : [] }
+      if (dry) return { source:{ complete:true }, rows:[] }
+      const rows = ['2025-06-15 02:35:00','2025-06-15 08:35:00','2025-06-15 11:35:00']
+        .slice(gap ? 1 : 0)
+        .filter(t => t >= params.startTime && t < params.endTime)
+        .map(ValueTime => ({ PointId, ValueTime, Value:0.1, ValueValid:1 }))
+      return { source:{ complete:true }, rows }
+    }
     const start = Date.parse(params.startTime.replace(' ','T') + 'Z')
     const stamp = (minutes:number) => new Date(start+minutes*60000).toISOString().slice(0,19).replace('T',' ')
-    const count = PointId === 18415652 ? 72 : PointId === 18415659 ? 24 : 1
-    const rows = Array.from({ length: count }, (_,i) => ({
-      PointId, ValueTime:stamp(i*10), Value:1, ValueValid:1, StaTime:stamp(i*60), AvgValue:1,
-    }))
-    if (gap && count === 72) rows.shift()
+    const rows = PointId === 18415659
+      ? Array.from({ length:192 }, (_,i) => ({ PointId, StaTime:stamp(i*60), AvgValue:1, StatusId:1 }))
+      : [{ PointId, ValueTime:stamp(0), Value:1, ValueValid:1 }]
     return { source:{ complete:true }, rows }
   }
   const input = { ...args, scope:'dynamic' } as const
   const full = await f.run(input,settings)
   assert.equal(full.status,'完成')
-  assert.deepEqual(full.dynamic?.map(i => i.value),[18,36,72,0,1,0.5,1])
+  assert.deepEqual(full.dynamic?.map(i => [i.metric,i.value]),[
+    ['rainfall',18],['rainfall',36],['rainfall',72],['inflow',0],['drainage',1],['borehole',0.5],
+  ])
+  assert.equal(full.monitoringSource?.requests.filter(r => r.action === 'water-hourly-history').length,1)
+  assert.ok(full.monitoringSource?.data_access.includes('water-point-realtime'))
+  assert.match(full.answer,/分钟雨强积分/)
+  assert.doesNotMatch(full.answer,/持续性需人工确认/)
   assert.equal(full.dynamic?.find(i => i.metric === 'borehole')?.grade,undefined)
   gap = true
   f.exec.callId = 'missing'
   const partial = await f.run(input,settings)
   assert.equal(partial.status,'部分完成')
-  assert.deepEqual(partial.dynamic?.map(i => i.value),[18,36,undefined,0,1,0.5,1])
+  assert.deepEqual(partial.dynamic?.map(i => i.value),[18,36,undefined,0,1,0.5])
+  t.mock.timers.enable({ apis:['Date'], now:new Date('2025-06-15T14:35:00+08:00') })
+  dry = true
+  f.exec.callId = 'dry'
+  const clear = await f.run({ workface, scope:'dynamic' },settings)
+  assert.equal(clear.status,'完成')
+  assert.deepEqual(clear.dynamic?.slice(0,3).map(i => [i.value,i.rainBand]),[[0,0],[0,0],[0,0]])
 })
 
-test('矩阵路径正文展示 C1～C6，保留橙色与未核查的紧急条件', async t => {
+test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急条件', async t => {
   const settings = await configured(t,yaml => yaml
-    .replace('pressure: null',pressureBinding)
     .replace('waterloggedAreasFile: 积水区.csv','waterloggedAreasFile: pools.csv')
     .replace('richnessWeight: 0.4','richnessWeight: 0.9').replace('channelWeight: 0.6','channelWeight: 0.1'))
   const files = resolve(settings.mineCatalogFile,'../data')
@@ -251,12 +268,46 @@ test('矩阵路径正文展示 C1～C6，保留橙色与未核查的紧急条件
   f.ctx.coalApplication.services.forPlugin = () => api
   const time = Date.UTC(2025,5,15,14,35)
   const stamp = (offset: number) => new Date(time-offset*86400000).toISOString().slice(0,19).replace('T',' ')
+  const rain = { ...point, PointId:18415652, Code:'64018101860205LJ050100100002', ValueTypeId:18532, Unit:'mm/min', IsSum:false }
+  const inflow = { ...point, PointId:18415659, Code:'64018101860205MN050300400501', ValueTypeId:10501, Unit:'m³/min' }
+  const drainage = { ...point, PointId:18415654, Code:'64018101860205LJ050400200302', ValueTypeId:10501, Unit:'m³', IsSum:true }
+  let includeRain = false
+  let includeDrainage = false
+  let inflowStatus: number | undefined
   api.call = async (_svc,_ver,_op,{ arguments:{ action, params } }) => {
-    if (action === 'water-point-definitions') return { source:{ complete:true },rows:[point,pressure] }
+    if (action === 'water-point-definitions') return {
+      source:{ complete:true },rows:[
+        point,...(includeRain ? [rain] : []),...(includeDrainage ? [drainage] : []),
+        ...(inflowStatus === undefined ? [] : [inflow]),
+      ],
+    }
     const id = Number(params.pointIds)
-    assert.ok([77,point.PointId].includes(id))
-    const rows = Array.from({ length: id === 77 ? 1 : 32 },(_,i) => ({
-      PointId:id,ValueTime:stamp(i),ValueValid:1,Value:id === 77 ? 1 : 1000,
+    if (id === rain.PointId) {
+      const rows = action === 'water-point-realtime' ? [] : ['2025-06-15 02:35:00','2025-06-15 11:35:00']
+        .filter(t => t >= params.startTime && t < params.endTime)
+        .map(ValueTime => ({ PointId:id, ValueTime, Value:0.7, ValueValid:1 }))
+      return { source:{ complete:true }, rows }
+    }
+    if (id === inflow.PointId) {
+      assert.equal(action,'water-hourly-history')
+      assert.equal(params.startTime,'2025-06-07 14:00:00')
+      assert.equal(params.endTime,'2025-06-15 14:00:00')
+      const start = Date.UTC(2025,5,7,14)
+      const rows = Array.from({ length:192 }, (_,i) => ({
+        PointId:id, StaTime:new Date(start+i*3600000).toISOString().slice(0,19).replace('T',' '),
+        AvgValue:i < 168 ? 1 : 2, StatusId:i === 191 ? inflowStatus : 1,
+      }))
+      return { source:{ complete:true }, rows }
+    }
+    if (id === drainage.PointId) {
+      assert.equal(action,'water-raw-history')
+      assert.equal(params.startTime,'2025-06-15 00:00:00')
+      assert.equal(params.endTime,'2025-06-15 14:35:01')
+      return { source:{ complete:true }, rows:[{ PointId:id, ValueTime:stamp(0), Value:96390, ValueValid:1 }] }
+    }
+    assert.equal(id,point.PointId)
+    const rows = [0,1,2,15,31].map(i => ({
+      PointId:id,ValueTime:stamp(i),ValueValid:1,Value:1000,
     })).filter(r => r.ValueTime >= params.startTime && r.ValueTime < params.endTime)
     return { source:{ complete:true },rows }
   }
@@ -265,11 +316,39 @@ test('矩阵路径正文展示 C1～C6，保留橙色与未核查的紧急条件
   if (result.comprehensive?.method === 'matrix') {
     assert.equal(result.comprehensive.risk,8)
     assert.equal(result.comprehensive.grade,3)
+    assert.equal(result.comprehensive.waterSourceIndex,.787)
+    assert.deepEqual(result.comprehensive.scores.map(s => s.id),['C1','C3','C4','C5','C6'])
+    assert.equal(result.comprehensive.scores.find(s => s.id === 'C4')?.score,0)
     assert.ok(result.comprehensive.uncheckedRules.includes('R1'))
   }
   assert.match(result.answer,/橙色预警 · 乘积矩阵/)
   assert.match(result.answer,/C1 富水性/)
   assert.match(result.answer,/C6 导水通道/)
+  assert.match(result.answer,/S1 = 0\.067×C1 \+ 0\.144×C3 \+ 0\.067×C4 \+ 0\.144×C5/)
+  assert.doesNotMatch(result.answer,/C2|水压/)
   assert.match(result.answer,/涌水量增幅/)
   assert.equal(result.distance?.value?.distanceM,0)
+  includeRain = true
+  f.exec.callId = 'with-rain'
+  const withRain = await f.run(args,{ ...settings,staticDataDir:files })
+  assert.equal(withRain.dynamic?.find(i => i.metric === 'rainfall')?.rainBand,4)
+  assert.deepEqual(withRain.comprehensive,result.comprehensive)
+  includeDrainage = true
+  f.exec.callId = 'with-drainage'
+  const withDrainage = await f.run(args,{ ...settings,staticDataDir:files })
+  assert.equal(withDrainage.dynamic?.find(i => i.metric === 'drainage')?.grade,4)
+  assert.match(withDrainage.answer,/96390 m³.*红色.*实际采集时间 2025-06-15 14:35:00/)
+  assert.deepEqual(withDrainage.comprehensive,result.comprehensive)
+  inflowStatus = 1
+  f.exec.callId = 'red-inflow'
+  const redInflow = await f.run(args,{ ...settings,staticDataDir:files })
+  assert.equal(redInflow.dynamic?.find(i => i.metric === 'inflow')?.value,100)
+  assert.equal(redInflow.comprehensive?.method,'emergency')
+  if (redInflow.comprehensive?.method === 'emergency') assert.equal(redInflow.comprehensive.rule,'R1')
+  inflowStatus = 2
+  f.exec.callId = 'invalid-inflow-hour'
+  const missingInflow = await f.run(args,{ ...settings,staticDataDir:files })
+  assert.equal(missingInflow.dynamic?.find(i => i.metric === 'inflow')?.grade,undefined)
+  assert.equal(missingInflow.comprehensive?.method,'matrix')
+  assert.ok(missingInflow.comprehensive?.uncheckedRules.includes('R1'))
 })

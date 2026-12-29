@@ -87,6 +87,7 @@ export async function buildPlugin(root, {
     target: 'es2022',
     write: false,
     minify: true,
+    tsconfigRaw: {compilerOptions:{jsx:'react'}},
     metafile: true,
     external: ['react', 'react-dom'],
     define: { 'process.env.NODE_ENV': '"production"' },

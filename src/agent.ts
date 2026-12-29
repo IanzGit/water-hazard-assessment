@@ -15,7 +15,7 @@ export function apply(ctx: any, config: RoofWarningSettings) {
     text: ({ agent }: any) => agent?.ctx.tools.get('skill', agent)
       && ctx.shellRuntime.rootOf(agent).skills?.includes(skillDefinition.name)
       && agent.ctx.tools.get(tools.analyzeRoofWaterWarning.capability.name, agent)
-      ? `工作面顶板水害研判使用 ${skillDefinition.name}，一次仅评估本矿一个已登记工作面。按工具原文展示综合结论、分项结果和缺项。以工具判定为准，不另查接口补齐，不推荐追问。全矿安全态势汇总按安全态势场景处理。`
+      ? `工作面顶板水害研判使用 ${skillDefinition.name}，一次仅评估本矿一个已登记工作面。水害研判页面明确请求监测查询时，直接使用页面指定的只读监测工具和参数，成功后简短告知完成。完整研判按工具原文展示综合结论、分项结果和缺项。以工具判定为准，不另查接口补齐，不推荐追问。全矿安全态势汇总按安全态势场景处理。`
       : '',
   })
 }

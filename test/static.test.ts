@@ -140,12 +140,16 @@ test('坐标选择最近单孔，C5 取最近区域，两项使用各自必需�
     writeFile(join(dir,'mine.csv'),csv([['点号','X','Y'],...vertices(rectangle(-100,-100,200,200))])),
     writeFile(join(dir,'face.csv'),csv([['工作面编号','顶点序号','X','Y'],...withId(face,rectangle(0,0,100,10))])),
     writeFile(join(dir,'drills.csv'),csv([['编号','X','Y','q'],['101',2,11,''],['102',50,14,0.1],['103',2,-1,0.2]])),
-    writeFile(join(dir,'monitoring.csv'),csv([['平台点号','X','Y'],['101',2,11],['102',50,14],['103',2,-1]])),
+    writeFile(join(dir,'monitoring.csv'),csv([['平台点号','X','Y'],['101',2,11],['102',50,14],['103',2,-1],
+      ['104','',0],['105',4,0],['105',5,0]])),
     writeFile(join(dir,'water.csv'),csv([['积水区编号','顶点序号','X','Y'],
       ...withId('远',rectangle(2,70,4,76)),...withId('近',rectangle(20,40,23,45))])),
   ])
   const spatial = await loadAssessmentSpatialData(settings,face,dir,signal)
   assert.deepEqual(await selectNearestBorehole(settings,spatial),{ value:{ id:'end',distanceM:1 } })
+  assert.deepEqual(await selectNearestBorehole({
+    ...settings,boreholes:{ ...settings.boreholes, missing:{ code:'unknown' }, blank:{ code:'104' }, duplicate:{ code:'105' } },
+  },spatial), { value:{ id:'end',distanceM:1,skippedIds:['blank','duplicate','missing'] } })
   assert.match((await selectNearestBorehole({ ...settings,boreholes:{ end:{ code:'unknown' } } },spatial)).reason!,/监测点坐标/)
   assert.deepEqual(await measureWaterloggedDistance(settings,spatial),{ value:{ id:'近',distanceM:30 } })
   assert.ok(listCatalogCsvFiles(settings).has('water.csv'))

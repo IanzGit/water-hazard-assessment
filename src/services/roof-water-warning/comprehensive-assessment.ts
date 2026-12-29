@@ -1,5 +1,5 @@
 type AssessmentInput = { grade?: number; reason?: string }
-type ScoreId = 'C1' | 'C2' | 'C3' | 'C4' | 'C5' | 'C6'
+type ScoreId = 'C1' | 'C3' | 'C4' | 'C5' | 'C6'
 type Inputs = Record<ScoreId, AssessmentInput> & { inflow: AssessmentInput & { value?: number } }
 type Rule = 'R1' | 'R2' | 'R3'
 type Check = boolean | undefined
@@ -10,12 +10,12 @@ type MonitoringComposite = {
 }
 
 export const scoreNames = {
-  C1: '富水性', C2: '水压', C3: '静态危险性', C4: '长观孔水位', C5: '积水区距离', C6: '导水通道',
+  C1: '富水性', C3: '静态危险性', C4: '长观孔水位', C5: '积水区距离', C6: '导水通道',
 }
-const waterSourceWeights = { C1: 58, C2: 58, C3: 124, C4: 58, C5: 124 } as const
-export const waterSourceFormula = 'S1 = 0.058×C1 + 0.058×C2 + 0.124×C3 + 0.058×C4 + 0.124×C5'
+const waterSourceWeights = { C1: 67, C3: 144, C4: 67, C5: 144 } as const
+export const waterSourceFormula = 'S1 = 0.067×C1 + 0.144×C3 + 0.067×C4 + 0.144×C5'
 const scoreIds = Object.keys(scoreNames) as ScoreId[]
-const monitorInputs = ['C2', 'C4', 'inflow'] as const
+const monitorInputs = ['C4', 'inflow'] as const
 const inputName = (id: keyof Inputs) => id === 'inflow' ? '涌水量增幅' : scoreNames[id]
 
 export type ComprehensiveResult = {
@@ -43,7 +43,7 @@ function monitoringComposite(inputs: Inputs): MonitoringComposite {
   const orange = grades.filter(g => g === 3).length
   const yellow = grades.filter(g => g === 2).length
   if (grades.includes(4) || orange >= 2) return { grade: 4, missing }
-  const minimum = orange || yellow === 3 ? 3 : yellow ? 2 : 0
+  const minimum = orange || yellow >= 2 ? 3 : yellow ? 2 : 0
   return missing.length ? { minimum: minimum || undefined, missing } : { grade: minimum, missing }
 }
 
@@ -58,7 +58,7 @@ const atLeastOrange = (grade: number) => grade >= 3
 export function assessComprehensive(inputs: Inputs): ComprehensiveResult {
   const monitoring = monitoringComposite(inputs)
   const levels = {
-    C1: staticScore(inputs.C1.grade), C2: inputs.C2.grade, C3: staticScore(inputs.C3.grade),
+    C1: staticScore(inputs.C1.grade), C3: staticScore(inputs.C3.grade),
     C4: inputs.C4.grade, C5: inputs.C5.grade, C6: staticScore(inputs.C6.grade),
   }
   const missing = [...scoreIds, 'inflow' as const].filter(id => inputs[id].grade === undefined)
@@ -93,12 +93,12 @@ export function assessComprehensive(inputs: Inputs): ComprehensiveResult {
   const base = { monitoring, missing, uncheckedRules }
   const emergency = checks.find(check => check.triggered === true)
   if (emergency) return { ...base, method: 'emergency', grade: 4, rule: emergency.rule, evidence: emergency.evidence }
-  const { C1, C2, C3, C4, C5, C6 } = levels
-  if (C1 === undefined || C2 === undefined || C3 === undefined || C4 === undefined || C5 === undefined || C6 === undefined) {
+  const { C1, C3, C4, C5, C6 } = levels
+  if (C1 === undefined || C3 === undefined || C4 === undefined || C5 === undefined || C6 === undefined) {
     return { ...base, method: 'unavailable' }
   }
-  const scoreThousandths = C1 * waterSourceWeights.C1 + C2 * waterSourceWeights.C2 +
-    C3 * waterSourceWeights.C3 + C4 * waterSourceWeights.C4 + C5 * waterSourceWeights.C5
+  const scoreThousandths = C1 * waterSourceWeights.C1 + C3 * waterSourceWeights.C3 +
+    C4 * waterSourceWeights.C4 + C5 * waterSourceWeights.C5
   const waterSourceLevel = waterSourceLevelOf(scoreThousandths)
   const risk = waterSourceLevel * C6
   const scores = scoreIds.map(id => ({

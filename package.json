@@ -9,7 +9,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "tsx --test test/*.test.ts",
-    "test:browser": "node --import tsx test/browser/server.ts"
+    "test:browser": "node --import tsx test/browser/server.ts",
+    "test:workspace": "node --import tsx test/browser/workspace.mjs"
   },
   "dependencies": { "yaml": "2.9.1" },
   "devDependencies": { "react": "18.3.1", "react-dom": "18.3.1" }

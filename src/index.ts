@@ -1,3 +1,5 @@
+import { workspaceRoute } from './services/workspace/contracts.ts'
+import { monitoringTool } from './tools/monitoring.ts'
 import { readFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
@@ -8,7 +10,7 @@ import { roofWaterWarningTool } from './tools/analyze-roof-water-warning.ts'
 export { apply as applyAgent } from './agent.ts'
 export type { MonitoringMetric as RoofMetric, MonitoringPointConfig as SensorBinding, MonitoringMetric, MonitoringPointConfig } from './services/roof-water-warning/config.ts'
 
-export const tools = { analyzeRoofWaterWarning: roofWaterWarningTool }
+export const tools = { analyzeRoofWaterWarning: roofWaterWarningTool, monitoring: monitoringTool }
 
 export const skillDefinition = {
   name: 'water-hazard-assessment-guide',
@@ -41,6 +43,6 @@ export async function createPlugin(root: string): Promise<PluginDefinition> {
     agent: 'dist/agent.js',
     host: 'dist/host.js',
     client: { id: '@coal/water-hazard-assessment', entry: 'dist/client.js' },
-    routes: [`${ROOF_MAPS_ROUTE}/`],
+    routes: [`${ROOF_MAPS_ROUTE}/`, workspaceRoute + '/'],
   }
 }

@@ -1,3 +1,4 @@
+export const warningNames = ['未触发预警', '蓝色', '黄色', '橙色', '红色']
 export const WORKFACE_CODE_PATTERN = /^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$/
 export const MINE_ID_PATTERN = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/
 export const STATIC_CSV_SOURCE_DIR = 'src/services/roof-water-warning/data'
@@ -6,7 +7,7 @@ export const MINE_CATALOG_FILE = 'mines.yaml'
 export const DEPLOYED_MINE_CATALOG_FILE = 'dist/mines.yaml'
 
 // 插件入口的兼容导出与监测指标共用。
-export type MonitoringMetric = 'rainfall' | 'inflow' | 'drainage' | 'borehole' | 'pressure'
+export type MonitoringMetric = 'rainfall' | 'inflow' | 'drainage' | 'borehole'
 export type MonitoringPointConfig = {
   metric: MonitoringMetric
   pointId: number
