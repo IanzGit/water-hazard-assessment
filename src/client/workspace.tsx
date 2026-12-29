@@ -82,7 +82,7 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
             throw Error()
           const workspaceSnapshot = await readSnapshot(receipt, abortController.signal)
           if (abortController.signal.aborted || readSavedWorkspaceReference(id, key) !== raw) return
-          if ('result' in workspaceSnapshot) {
+          if ('assessment' in workspaceSnapshot) {
             setAssessmentSnapshot({ snapshot: workspaceSnapshot, receipt })
             setResultPageVisible(readSavedWorkspaceReference(id, 'visible') === 'yes')
           } else setCurrentMonitoring(workspaceSnapshot)
@@ -109,7 +109,7 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
     try {
       const workspaceSnapshot = await readSnapshot(assessmentSnapshot.receipt, signal)
       signal.throwIfAborted()
-      if (!('result' in workspaceSnapshot)) throw Error()
+      if (!('assessment' in workspaceSnapshot)) throw Error()
       setAssessmentSnapshot({ receipt: assessmentSnapshot.receipt, snapshot: workspaceSnapshot })
       setTaskError('')
       navigateToResultPage(true)
@@ -143,7 +143,7 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
       const receipt = await submitWorkspaceTaskAndWaitForReceipt(binding, job, signal, setTaskStatus)
       const workspaceSnapshot = await readSnapshot(receipt, signal)
       signal.throwIfAborted()
-      if ('result' in workspaceSnapshot) {
+      if ('assessment' in workspaceSnapshot) {
         setAssessmentSnapshot({ snapshot: workspaceSnapshot, receipt })
         navigateToResultPage(true)
       } else if (workspaceSnapshot.job.mode === 'current') setCurrentMonitoring(workspaceSnapshot)
@@ -170,7 +170,7 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
             run={executeWorkspaceTask}
             error={taskError}
             last={
-              assessmentSnapshot && assessmentSnapshot.snapshot.result.workface === mineOverview.current ? () => void reopenAssessment() : undefined
+              assessmentSnapshot && assessmentSnapshot.snapshot.assessment.workfaceCode === mineOverview.current ? () => void reopenAssessment() : undefined
             }
           />
         ) : (

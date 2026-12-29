@@ -8,7 +8,7 @@ import {
 
 const time = Date.UTC(2025, 5, 15, 14, 35)
 const signal = new AbortController().signal
-const nearest = { value: { id: 'Z6', distanceM: 15 } }
+const nearest = { boreholeId: 'Z6', distanceM: 15, skippedBoreholeIds: [], unavailableReason: null }
 const current = await loadMineConfig('mines.yaml')
 type StaticDataRow = MonitoringApiRow
 const point = (PointId: number, ValueTypeId: number, Unit: string) => ({
@@ -58,8 +58,12 @@ const minute = 60_000
 const rainSnapshot = (when: number, value: number) => ({
   ...rainPoint, ...reading(1,when,value), DevStatusId:110, ValueStatusId:1,
 })
-const rain = async (read: ReadMonitoringRows, t = time, currentAssessment = false) =>
-  (await analyzeDynamicWarnings(read, mine, nearest, t, signal, currentAssessment)).slice(0,3)
+const rain = async (read: ReadMonitoringRows, t = time, currentAssessment = false) => {
+  const { rainfall3h, rainfall6h, rainfall12h } = await analyzeDynamicWarnings(read, mine, nearest, t, signal, currentAssessment)
+  return [rainfall3h, rainfall6h, rainfall12h]
+}
+const details = (reading: { description: string | null; unavailableReason: string | null }) =>
+  [reading.description, reading.unavailableReason].filter(Boolean).join('，')
 
 test('分钟网格相对 T 布置，沿用分钟开始前最后有效读数，拼接实时并排除迟于 T 的小数秒', async () => {
   const t = time + 17_000
@@ -69,39 +73,44 @@ test('分钟网格相对 T 布置，沿用分钟开始前最后有效读数，�
     reading(1,t-2*minute,-1), { ...reading(1,t,999), ValueTime: stamp(t) + '.0000001' }]
   const items = await rain(history(rows,catalog,[rainSnapshot(t-minute,0.2)]),t)
   for (const item of items) {
-    assert.ok(Math.abs(item.value! - 0.9) < 1e-12)
-    assert.equal(item.rainBand,0)
-    assert.equal(item.grade,undefined)
-    assert.match(item.evidence,/14:35:17，分钟雨强积分.*有效记录 2 条/)
-    assert.match(item.evidence,/实时读数/)
+    assert.ok(Math.abs(item.cumulativeRainfallMm! - 0.9) < 1e-12)
+    assert.equal(item.rainfallCondition,0)
+    assert.equal("warningGrade" in item, false)
+    assert.equal(item.validReadingCount, 2)
+    assert.equal(item.realtimeReading?.observedAt, stamp(t-minute))
+    assert.equal(item.startReading?.rainfallRateMmPerMin, 0)
+    assert.equal(item.startBasis, "observed-rate")
+    assert.match(details(item),/14:35:17，分钟雨强积分.*有效记录 2 条/)
+    assert.match(details(item),/实时读数/)
   }
-  assert.deepEqual((await rain(history(rows,catalog,[rainSnapshot(t+1000,0.2)]),t)).map(i => i.value),[1.4,1.4,1.4])
+  assert.deepEqual((await rain(history(rows,catalog,[rainSnapshot(t+1000,0.2)]),t)).map(i => i.cumulativeRainfallMm),[1.4,1.4,1.4])
 })
 
 test('窗口独立取起点基准，保持状态按时间计算，达到 50 或 100 mm 即升档', async () => {
   const early = reading(1,time-7*hour,0)
   const items = await rain(history([early, reading(1,time-100*minute,0.5)]))
-  assert.deepEqual(items.map(i => [i.value,i.rainBand,i.grade]), [[50,3,undefined],[50,2,undefined],[undefined,undefined,undefined]])
-  assert.match(items[2].evidence,/缺少窗口起点/)
+  assert.deepEqual(items.map(i => [i.cumulativeRainfallMm,i.rainfallCondition]), [[50,3],[50,2],[null,null]])
+  assert.match(details(items[2]),/缺少窗口起点/)
   const red = await rain(history([reading(1,time-12*hour,0), reading(1,time-150*minute,0.7), reading(1,time-50*minute,0.6)]))
-  assert.deepEqual(red.map(i => [i.value,i.rainBand]),[[100,4],[100,2],[100,1]])
+  assert.deepEqual(red.map(i => [i.cumulativeRainfallMm,i.rainfallCondition]),[[100,4],[100,2],[100,1]])
 })
 
 test('当前窗口无有效历史时，正常且有效的近期实时零值可判 0，历史复盘不以此补值', async () => {
   const read = history([],catalog,[rainSnapshot(time-30_000,0)])
   const zero = await rain(read,time,true)
-  assert.deepEqual(zero.map(i => [i.value,i.rainBand]),[[0,0],[0,0],[0,0]])
-  assert.match(zero[0].evidence,/状态正常.*有效读数为 0/)
-  assert.ok((await rain(read)).every(i => i.value === undefined))
+  assert.deepEqual(zero.map(i => [i.cumulativeRainfallMm,i.rainfallCondition]),[[0,0],[0,0],[0,0]])
+  assert.equal(zero[0].startBasis, "realtime-zero")
+  assert.match(details(zero[0]),/状态正常.*有效读数为 0/)
+  assert.ok((await rain(read)).every(i => i.cumulativeRainfallMm === null))
   for (const row of [
     rainSnapshot(time-30_000,0.7), rainSnapshot(time-20*minute,0), rainSnapshot(time+1000,0),
     { ...rainSnapshot(time,0), DevStatusId:116 }, { ...rainSnapshot(time,0), ValueStatusId:0 },
     { ...rainSnapshot(time,0), ValueValid:0 },
   ]) {
-    assert.ok((await rain(history([],catalog,[row]),time,true)).every(i => i.value === undefined))
+    assert.ok((await rain(history([],catalog,[row]),time,true)).every(i => i.cumulativeRainfallMm === null))
   }
   const conflict = await rain(history([reading(1,time-13*hour,0.7)],catalog,[rainSnapshot(time,0)]),time,true)
-  assert.ok(conflict.every(i => i.value === undefined && i.evidence.includes('缺少历史变化记录')))
+  assert.ok(conflict.every(i => i.cumulativeRainfallMm === null && details(i).includes('缺少历史变化记录')))
 })
 
 test('历史出错或截断时不使用实时零值，起点前回溯失败只影响依赖该数据的窗口', async () => {
@@ -114,15 +123,15 @@ test('历史出错或截断时不使用实时零值，起点前回溯失败只�
       }
       return fallback(request,signal)
     },time,true)
-    assert.ok(items.every(i => i.value === undefined && !i.evidence.includes('private')))
+    assert.ok(items.every(i => i.cumulativeRainfallMm === null && !details(i).includes('private')))
   }
   const read = history([reading(1,time-6*hour,0), reading(1,time-100*minute,0.5)])
   const items = await rain((request, signal) => {
     if (request.action === 'water-raw-history' && request.params.endTime === stamp(time-12*hour)) throw new Error('failed')
     return read(request,signal)
   })
-  assert.deepEqual(items.map(i => i.value),[50,50,undefined])
-  assert.match(items[2].evidence,/起点前雨强回溯未完成/)
+  assert.deepEqual(items.map(i => i.cumulativeRainfallMm),[50,50,null])
+  assert.match(details(items[2]),/起点前雨强回溯未完成/)
 })
 
 test('小时流量按起点对齐，基线排除本期，阈值升档，异常小时和零基线时保留独立水量', async () => {
@@ -131,30 +140,36 @@ test('小时流量按起点对齐，基线排除本期，阈值升档，异常�
     PointId: 2, StaTime: stamp(end - (192-i)*hour), AvgValue: (i < 168 ? baseline : 1000*ratio) / 1440, StatusId:1,
   }))
   for (const [i,ratio] of [1,1.3,1.5,1.8,2].entries()) {
-    const item = (await run(inflow(ratio)))[3]
-    assert.equal(item.grade, i)
-    assert.match(item.evidence, /前 7 天日均 1000.00/)
+    const item = (await run(inflow(ratio))).inflow
+    assert.equal(item.warningGrade, i)
+    assert.match(details(item), /前 7 天日均 1000.00/)
   }
   const rows = inflow(1.5)
   const complete = (await run([
     ...rows, rows[0], { ...rows[191], StaTime:stamp(end), AvgValue:9999 },
-  ].reverse()))[3]
-  assert.equal(complete.value,50)
-  const zero = (await run(inflow(0.12, 0)))[3]
-  assert.match(zero.evidence, /120.00.*基线为零/)
-  assert.equal(zero.value, undefined)
+  ].reverse())).inflow
+  assert.equal(complete.increasePercent,50)
+  assert.equal(complete.observationPeriod.totalVolumeM3, 1500)
+  assert.ok(Math.abs(complete.baselinePeriod.totalVolumeM3! - 7000) < 1e-9)
+  assert.ok(Math.abs(complete.baselineDailyVolumeM3! - 1000) < 1e-9)
+  assert.deepEqual(complete.observationPeriod.window, { start: stamp(end-day), end: stamp(end) })
+  const zero = (await run(inflow(0.12, 0))).inflow
+  assert.match(details(zero), /120.00.*基线为零/)
+  assert.equal(zero.increasePercent, null)
   for (const gap of [0,191]) {
     for (const StatusId of [0,2,undefined]) {
-      const item = (await run(rows.map((r,i) => i === gap ? { ...r, StatusId, ValueValid:1 } : r)))[3]
-      assert.match(item.evidence, gap ? /观测期缺少 1 小时/ : /基线期缺少 1 小时/)
-      assert.match(item.evidence, gap ? /前 7 天总量 7000.00.*日均 1000.00/ : /24 h 总量 1500.00/)
-      assert.ok(item.evidence.includes(String(rows[gap].StaTime)))
-      assert.equal(item.value,undefined)
-      assert.equal(item.grade,undefined)
+      const item = (await run(rows.map((r,i) => i === gap ? { ...r, StatusId, ValueValid:1 } : r))).inflow
+      assert.match(details(item), gap ? /观测期缺少 1 小时/ : /基线期缺少 1 小时/)
+      assert.match(details(item), gap ? /前 7 天总量 7000.00.*日均 1000.00/ : /24 h 总量 1500.00/)
+      const incompletePeriod = gap ? item.observationPeriod : item.baselinePeriod
+      assert.equal(incompletePeriod.missingHourCount, 1)
+      assert.equal(incompletePeriod.missingHourRanges?.[0].start, rows[gap].StaTime)
+      assert.equal(item.increasePercent,null)
+      assert.equal(item.warningGrade,null)
     }
   }
-  const normal = (await run(rows.map(r => ({ ...r, StatusId:'1', ValueValid:0 }))))[3]
-  assert.equal(normal.value,50)
+  const normal = (await run(rows.map(r => ({ ...r, StatusId:'1', ValueValid:0 })))).inflow
+  assert.equal(normal.increasePercent,50)
 })
 
 test('复盘模拟 11 月涌水历史：每次仅请求一次小时表，完整窗口评级，停更缺 24 和 51 个小时', async () => {
@@ -170,8 +185,7 @@ test('复盘模拟 11 月涌水历史：每次仅请求一次小时表，完整�
     let hourlyRequests = 0
     const end = Math.floor(t/hour)*hour
     const result = await analyzeDynamicWarnings((request, signal) => {
-      if (request.action !== 'water-point-definitions') {
-        assert.equal(request.action,'water-hourly-history')
+      if (request.action === 'water-hourly-history') {
         assert.deepEqual(request.params,{ pointIds:'2', startTime:stamp(end-8*day), endTime:stamp(end) })
         hourlyRequests++
         if (truncated) return Promise.resolve(parseMonitoringRows({
@@ -181,25 +195,26 @@ test('复盘模拟 11 月涌水历史：每次仅请求一次小时表，完整�
       return read(request,signal)
     },settings,nearest,t,signal)
     assert.equal(hourlyRequests,1)
-    return result[3]
+    return result.inflow
   }
   const rated: number[] = []
   for (let end = first+8*day; end <= last+hour; end += hour) {
-    if ((await assess(end)).grade !== undefined) rated.push(end)
+    if ((await assess(end)).warningGrade !== null) rated.push(end)
   }
   assert.equal(rated.length,141)
   assert.equal(rated[0],nov(14,15))
   assert.equal(rated.at(-1),nov(20,11))
   const blue = await assess(comparison + 35*minute)
-  assert.equal(blue.value,48.71)
-  assert.equal(blue.grade,1)
+  assert.equal(blue.increasePercent,48.71)
+  assert.equal(blue.warningGrade,1)
   const stopped = await assess(nov(23,14))
-  assert.match(stopped.evidence,/观测期缺少 24 小时.*基线期缺少 51 小时/)
-  assert.equal(stopped.value,undefined)
-  assert.equal(stopped.grade,undefined)
+  assert.match(details(stopped),/观测期缺少 24 小时.*基线期缺少 51 小时/)
+  assert.equal(stopped.increasePercent,null)
+  assert.equal(stopped.warningGrade,null)
   const unavailable = await assess(comparison,true)
-  assert.match(unavailable.evidence,/小时统计不可用.*数据不完整/)
-  assert.equal(unavailable.grade,undefined)
+  assert.match(details(unavailable),/小时统计不可用.*数据不完整/)
+  assert.equal(unavailable.warningGrade,null)
+  assert.equal(unavailable.observationPeriod.missingHourCount, null)
 })
 
 test('排水量取当日最近有效累计，不跨日、不累加，包含 T 并排除晚 0.0000001 秒的记录', async () => {
@@ -207,19 +222,19 @@ test('排水量取当日最近有效累计，不跨日、不累加，包含 T �
     for (const offset of [-1,0]) {
       const item = (await run([reading(3,time,n+offset), reading(3,time-hour,120000), {
         ...reading(3,time,99999), ValueTime: stamp(time) + '.0000001',
-      }]))[4]
-      assert.equal(item.value, n + offset)
-      assert.equal(item.grade, i+1+offset)
-      assert.equal(item.pointName, '3')
-      assert.equal(item.evidence,'实际采集时间 ' + stamp(time))
+      }])).drainage
+      assert.equal(item.dailyDrainageM3, n + offset)
+      assert.equal(item.warningGrade, i+1+offset)
+      assert.equal(item.pointCode, '3')
+      assert.equal(item.observedAt, stamp(time))
     }
   }
   const midnight = Date.UTC(2025,5,15)
-  const missing = (await run([reading(3,midnight-1000,15000), { ...reading(3,midnight,0), ValueValid:0 }], mine, midnight))[4]
-  assert.equal(missing.value,undefined)
-  assert.equal(missing.grade,undefined)
-  assert.equal(missing.evidence,'当日无有效累计读数')
-  assert.equal((await run([reading(3,midnight,0)], mine, midnight))[4].value, 0)
+  const missing = (await run([reading(3,midnight-1000,15000), { ...reading(3,midnight,0), ValueValid:0 }], mine, midnight)).drainage
+  assert.equal(missing.dailyDrainageM3,null)
+  assert.equal(missing.warningGrade,null)
+  assert.equal(details(missing),'当日无有效累计读数')
+  assert.equal((await run([reading(3,midnight,0)], mine, midnight)).drainage.dailyDrainageM3, 0)
 })
 
 test('水位偏差须严格超过极差倍数，降幅含下限，稀疏基线够跨度即可评级', async () => {
@@ -230,19 +245,26 @@ test('水位偏差须严格超过极差倍数，降幅含下限，稀疏基线�
   assert.equal(waterLevelGrade(0.08,10,0), 0)
   const baseline = [reading(4,time-12*day,1001), reading(4,time-8*day,999), reading(4,time-2*day,1000)]
   const pair = [reading(4,time-day,996), reading(4,time,995.5), { ...reading(4,time,0), ValueTime: stamp(time)+'.001' }]
-  const item = (await run([...baseline,...pair]))[5]
-  assert.equal(item.grade,4)
-  assert.match(item.evidence,/基线有效 3 条，实际覆盖 10.00 天/)
-  assert.match(item.evidence,/均值 1000.000 m，最大变幅 2 m/)
+  const item = (await run([...baseline,...pair])).boreholeWaterLevel
+  assert.equal(item.warningGrade,4)
+  assert.deepEqual(item.latestReading, { waterLevelM: 995.5, observedAt: stamp(time) })
+  assert.deepEqual(item.referenceReading, { waterLevelM: 996, observedAt: stamp(time-day) })
+  assert.equal(item.baseline.validReadingCount, 3)
+  assert.equal(item.baseline.spanDays, 10)
+  assert.equal(item.baseline.meanWaterLevelM, 1000)
+  assert.equal(item.baseline.maximumVariationM, 2)
+  assert.equal(item.baseline.absoluteDeviationM, 4.5)
+  assert.match(details(item),/基线有效 3 条，实际覆盖 10.00 天/)
+  assert.match(details(item),/均值 1000.000 m，最大变幅 2 m/)
   for (const insufficient of [
     [baseline[0],baseline[2]],
     [reading(4,time-11*day,1001), ...baseline.slice(1)],
     [{ ...baseline[0], ValueTime:baseline[0].ValueTime + '.0000001' }, ...baseline.slice(1)],
   ]) {
-    const partial = (await run([...insufficient,...pair]))[5]
-    assert.equal(partial.value,0.5)
-    assert.equal(partial.grade,undefined)
-    assert.match(partial.evidence,/最新历史水位.*基线需至少 3 条且跨度至少 10 天，无法评级/)
+    const partial = (await run([...insufficient,...pair])).boreholeWaterLevel
+    assert.equal(partial.waterLevelDropM,0.5)
+    assert.equal(partial.warningGrade,null)
+    assert.match(details(partial),/最新历史水位.*基线需至少 3 条且跨度至少 10 天，无法评级/)
   }
 })
 
@@ -255,41 +277,42 @@ test('模拟 11-05 起至 11-20 的快照，正常时取得 0 级，11-23 时两
   const check = async (t: number) => (await analyzeDynamicWarnings((request, signal) => {
     if (request.params.pointIds === '4') calls.push([request.action,String(request.params.startTime),String(request.params.endTime)])
     return read(request,signal)
-  },mine,nearest,t,signal))[5]
+  },mine,nearest,t,signal)).boreholeWaterLevel
   const normal = await check(november(20))
-  assert.equal(normal.value,0.02)
-  assert.equal(normal.grade,0)
-  assert.match(normal.evidence,/基线有效 3 条，实际覆盖 13.00 天/)
+  assert.equal(normal.waterLevelDropM,0.02)
+  assert.equal(normal.warningGrade,0)
+  assert.match(details(normal),/基线有效 3 条，实际覆盖 13.00 天/)
   assert.deepEqual(calls.splice(0),[['water-raw-history',stamp(november(20)-31*day),stamp(november(20)+1000)]])
   const stopped = await check(november(23))
-  assert.equal(stopped.value,undefined)
-  assert.equal(stopped.grade,undefined)
-  assert.match(stopped.evidence,/最新历史水位 1000 m（2025-11-20 09:00:00）.*实际覆盖 15.00 天.*命中同一条/)
+  assert.equal(stopped.waterLevelDropM,null)
+  assert.equal(stopped.warningGrade,null)
+  assert.match(details(stopped),/最新历史水位 1000 m（2025-11-20 09:00:00）.*实际覆盖 15.00 天.*命中同一条/)
   assert.deepEqual(calls,[['water-raw-history',stamp(november(23)-31*day),stamp(november(23)+1000)]])
 })
 
 test('只读取选定孔，保留早于基线的参考读数，不跨未查全区间寻找旧值', async () => {
   const rows = [reading(4,time-40*day,100), reading(4,time-hour,100.1), reading(5,time-day,101), reading(5,time-3*day,102)]
   const result = await run(rows)
-  assert.equal(result[5].value,-0.1)
-  assert.match(result[5].evidence, /15.00 m/)
-  assert.equal(result.filter(i => i.metric === 'borehole').length,1)
+  assert.equal(result.boreholeWaterLevel.waterLevelDropM,-0.1)
+  assert.match(details(result.boreholeWaterLevel), /15.00 m/)
+  assert.equal(result.boreholeWaterLevel.boreholeId, 'Z6')
+  assert.equal(result.boreholeWaterLevel.distanceM, 15)
   const read = history(rows)
   const blocked = await analyzeDynamicWarnings((request, signal) => {
     if (request.params.pointIds === '4' && request.params.endTime === stamp(time-31*day)) throw new Error('internal')
     assert.notEqual(request.params.pointIds, '5')
     return read(request, signal)
   }, mine, nearest, time, signal)
-  assert.equal(blocked[5].value, undefined)
-  assert.match(blocked[5].evidence,/无法确定参考水位/)
-  assert.doesNotMatch(blocked[5].evidence,/internal/)
+  assert.equal(blocked.boreholeWaterLevel.waterLevelDropM, null)
+  assert.match(details(blocked.boreholeWaterLevel),/无法确定参考水位/)
+  assert.doesNotMatch(details(blocked.boreholeWaterLevel),/internal/)
   const truncated = await analyzeDynamicWarnings((request, signal) => {
     if (request.params.pointIds === '4') return Promise.resolve(parseMonitoringRows({
       rows, source:{ complete:true }, truncated:true,
     }))
     return read(request, signal)
   },mine,nearest,time,signal)
-  assert.equal(truncated[5].value,undefined)
-  assert.equal(truncated[5].grade,undefined)
-  assert.match(truncated[5].evidence,/数据不完整/)
+  assert.equal(truncated.boreholeWaterLevel.waterLevelDropM,null)
+  assert.equal(truncated.boreholeWaterLevel.warningGrade,null)
+  assert.match(details(truncated.boreholeWaterLevel),/数据不完整/)
 })

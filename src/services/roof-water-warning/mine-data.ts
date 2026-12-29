@@ -5,7 +5,7 @@ import { parseDocument } from 'yaml'
 import { z } from 'zod'
 import {
   MINE_ID_PATTERN, WORKFACE_CODE_PATTERN, DEPLOYED_MINE_CONFIG_FILE, DEPLOYED_STATIC_CSV_DIR,
-  type XY, type StaticResult, type SpatialValue, type MineOverview, type StaticDataTable, type MonitoringStation,
+  type XY, type SpatialFileSource, type MineOverview, type StaticDataTable, type MonitoringStation,
 } from '../../contracts.ts'
 
 const REQUIRED_TEXT = z.string().trim().min(1)
@@ -37,24 +37,26 @@ export function parseMineConfig(yamlText: string): MineConfig {
     workfaces[key] = asRecord(workface)
   }
   if (!Object.keys(workfaces).length) throw new Error('未登记工作面')
-  return { ...raw, mineId, name, workfaces, revision: createHash('sha256').update(yamlText).digest('hex') }
+  return {
+    ...raw, // 矿井的资料文件与监测绑定等配置，按实际使用的分项做校验。
+    mineId, // 校验后的部署矿井标识，供目标核对。
+    name, // 矿井显示名称。
+    workfaces, // 以规范化工作面编号索引的登记信息。
+    revision: createHash('sha256').update(yamlText).digest('hex'), // 原始 YAML 内容的版本指纹。
+  }
 }
 
-export async function loadMineConfig(file: string, signal?: AbortSignal) {
+export async function loadMineConfig(file: string, signal?: AbortSignal): Promise<MineConfig> {
   return parseMineConfig(await readFile(file, { encoding: 'utf8', signal }))
 }
 
-export function findAssessmentTarget(
-  catalog: MineConfig, workface: string, mine?: string,
-) {
-  const selectors = [catalog.mineId, catalog.name]
-  if (Number.isSafeInteger(catalog.platformUnitId)) selectors.push(String(catalog.platformUnitId))
-  if (mine !== undefined && !selectors.some(id => id.toLowerCase() === mine.trim().toLowerCase())) {
-    return { error: '指定矿井与本次部署不符。' } as const
+export function assessmentTargetIssue(mine: MineConfig, workfaceCode: string, requestedMine?: string): string | null {
+  const selectors = [mine.mineId, mine.name]
+  if (Number.isSafeInteger(mine.platformUnitId)) selectors.push(String(mine.platformUnitId))
+  if (requestedMine !== undefined && !selectors.some(id => id.toLowerCase() === requestedMine.trim().toLowerCase())) {
+    return '指定矿井与本次部署不符。'
   }
-  const face = catalog.workfaces[workface]
-  if (!face) return { error: '该工作面未在本矿登记。' } as const
-  return { face }
+  return Object.hasOwn(mine.workfaces, workfaceCode) ? null : '该工作面未在本矿登记。'
 }
 
 // 构建时只收集打包需要的文件名，绝不从业务输入读取路径。
@@ -81,7 +83,13 @@ export type RoofWarningSettings = {
 }
 
 // 可信部署配置及本次 CSV 读取边界
-export async function loadMineDataContext(settings: RoofWarningSettings, signal: AbortSignal) {
+type CsvRow = { line: number; fields: Record<string, string> }
+type ReadCsv = (
+  file: unknown, label: string, requiredColumns: string[], recordSource?: (source: SpatialFileSource) => void,
+) => Promise<CsvRow[]>
+export type MineDataContext = { mine: MineConfig; signal: AbortSignal; readCsv: ReadCsv }
+
+export async function loadMineDataContext(settings: RoofWarningSettings, signal: AbortSignal): Promise<MineDataContext> {
   const configPath = settings.mineCatalogFile ?? join(settings.pluginRoot, DEPLOYED_MINE_CONFIG_FILE)
   const csvDirectory = settings.staticDataDir ?? join(settings.pluginRoot, DEPLOYED_STATIC_CSV_DIR)
   if (!isAbsolute(configPath) || !isAbsolute(csvDirectory)) throw new Error('资料目录配置无效')
@@ -98,7 +106,7 @@ export async function loadMineDataContext(settings: RoofWarningSettings, signal:
     throw new Error('本次部署未开放该矿井。')
   }
 
-  async function readCsv(file: unknown, label: string, requiredColumns: string[], sources?: StaticResult['sources']) {
+  const readCsv: ReadCsv = async (file, label, requiredColumns, recordSource) => {
     if (typeof file !== 'string' || !file) throw new Error(label + '未配置')
     const filePath = await resolveStaticCsvPath(csvDirectory, file).catch(() => {
       signal.throwIfAborted()
@@ -108,14 +116,15 @@ export async function loadMineDataContext(settings: RoofWarningSettings, signal:
       signal.throwIfAborted()
       throw new Error(label + '读取失败')
     })
-    sources?.push({ file, sha256: createHash('sha256').update(bytes).digest('hex') })
+    recordSource?.({ file, sha256: createHash('sha256').update(bytes).digest('hex') })
     return parseCsvRows(bytes.toString('utf8'), label, requiredColumns)
   }
-  return { mine, signal, readCsv }
+  return {
+    mine, // 当前部署允许的单矿配置。
+    signal, // 本次读取和后续计算共用的取消信号。
+    readCsv, // 从受控目录读取 CSV，可在解析前登记文件和内容哈希。
+  }
 }
-
-export type MineDataContext = Awaited<ReturnType<typeof loadMineDataContext>>
-type CsvRow = { line: number; fields: Record<string, string> }
 
 // 首页摘要和单表浏览
 const STATIC_DATA_TABLES = {
@@ -127,7 +136,7 @@ const STATIC_DATA_TABLES = {
   coal: { label: '煤厚', file: 'thicknessFile', columns: ['位置横坐标Y', '煤厚/采高(m)'] },
 }
 
-export async function loadStaticDataTable(context: MineDataContext, tableName: string, workfaceCode?: string | null) {
+export async function loadStaticDataTable(context: MineDataContext, tableName: string, workfaceCode?: string | null): Promise<CsvRow[]> {
   if (!Object.hasOwn(STATIC_DATA_TABLES, tableName)) throw new Error('资料类型无效')
   if (tableName === 'stations') return loadMonitoringStationRows(context)
   const { mine, readCsv } = context
@@ -137,7 +146,7 @@ export async function loadStaticDataTable(context: MineDataContext, tableName: s
   return readCsv(file, table.label, table.columns)
 }
 
-export async function loadMonitoringStationRows(context: MineDataContext) {
+export async function loadMonitoringStationRows(context: MineDataContext): Promise<CsvRow[]> {
   const { label, columns } = STATIC_DATA_TABLES.stations
   const rows = await context.readCsv(context.mine.monitoringCoordinatesFile, label, columns)
   return rows.filter(row => row.fields.平台点号)
@@ -213,11 +222,11 @@ export async function loadMineOverview(context: MineDataContext, workfaceCode: s
     }
   }
   const monitoringStations: MonitoringStation[] = stationRows.map(row => ({
-    code: row.fields.平台点号,
-    name: row.fields.平台测点名称 || row.fields.平台点号,
-    kind: row.fields.定义类型,
-    unit: row.fields.单位,
-    xy: readDisplayCoordinates(row),
+    code: row.fields.平台点号, // 用于关联平台读数的台账编码。
+    name: row.fields.平台测点名称 || row.fields.平台点号, // 页面显示名称，缺失时用点号。
+    kind: row.fields.定义类型, // 台账中的测点类别。
+    unit: row.fields.单位, // 台账记录的计量单位。
+    xy: readDisplayCoordinates(row), // 图上标注位置，缺少可用坐标时省略。
   }))
   const primaryMonitoringStations = [
     ['降雨', mine.rainfall], ['矿井涌水', mine.inflow], ['当日排水', mine.drainage],
@@ -228,24 +237,36 @@ export async function loadMineOverview(context: MineDataContext, workfaceCode: s
       ? [{ name: String(name), code }] : []
   })
   return {
-    name: mine.name, revision: mine.revision, registered: registeredWorkfaceCodes, current: selectedWorkfaceCode,
-    aquifer: String(selectedWorkface?.aquifer ?? ''), warnings, unverified: [...workfacesWithInvalidBoundaries],
+    name: mine.name, // 工作台展示的矿井名称。
+    revision: mine.revision, // 生成本次概览所用的矿井配置版本。
+    registered: registeredWorkfaceCodes, // 可选的已登记工作面编号。
+    current: selectedWorkfaceCode, // 当前选中的工作面编号。
+    aquifer: String(selectedWorkface?.aquifer ?? ''), // 当前工作面的保护对象名称。
+    warnings, // 图层和静态资料读取或校验异常，供概览提示。
+    unverified: [...workfacesWithInvalidBoundaries], // 边界未通过校验的工作面编号。
     counts: {
-      mine: mineBoundary.length, faces: Object.keys(workfaceBoundaries).length,
-      areas: Object.keys(waterloggedBoundaries).length, stations: monitoringStations.length,
-      holes: boreholeRows.length, coal: thicknessRows.length,
+      mine: mineBoundary.length, // 井田轮廓顶点数。
+      faces: Object.keys(workfaceBoundaries).length, // 有可展示边界的工作面数。
+      areas: Object.keys(waterloggedBoundaries).length, // 有可展示边界的积水区数。
+      stations: monitoringStations.length, // 监测站台账数。
+      holes: boreholeRows.length, // 钻孔资料行数。
+      coal: thicknessRows.length, // 当前工作面的煤厚资料行数。
     },
-    mine: mineBoundary, faces: workfaceBoundaries, areas: waterloggedBoundaries,
-    stations: monitoringStations, focus: primaryMonitoringStations,
-    coal: thicknessRows.map(row => row.fields),
+    mine: mineBoundary, // 工作台地图所用的井田边界。
+    faces: workfaceBoundaries, // 按编号组织的工作面边界。
+    areas: waterloggedBoundaries, // 按编号组织的积水区边界。
+    stations: monitoringStations, // 带台账信息的监测测点。
+    focus: primaryMonitoringStations, // 已能匹配台账的重点测点名称和编码。
+    coal: thicknessRows.map(row => row.fields), // 当前工作面的煤厚明细。
     holes: boreholeRows.flatMap(row => {
       const coordinates = readDisplayCoordinates(row)
+      // 只交付可定位钻孔的编号和坐标，供地图标注。
       return coordinates ? [{ name: row.fields.编号, xy: coordinates }] : []
     }),
   }
 }
 
-export function readWaterloggedBoundaries(rows: CsvRow[]) {
+export function readWaterloggedBoundaries(rows: CsvRow[]): { areaId: string; polygon: XY[] }[] {
   if (!rows.length) throw new Error('积水区边界无记录')
   // 研判保留原始编号，按登记顺序处理同距区域。
   const rowsByAreaId = new Map<string, CsvRow[]>()
@@ -255,7 +276,10 @@ export function readWaterloggedBoundaries(rows: CsvRow[]) {
     if (areaRows) areaRows.push(row)
     else rowsByAreaId.set(areaId, [row])
   }
-  return [...rowsByAreaId].map(([areaId, areaRows]) => ({ areaId, polygon: parseWaterloggedBoundary(areaId, areaRows) }))
+  return [...rowsByAreaId].map(([areaId, areaRows]) => ({
+    areaId, // 原始的积水区登记编号。
+    polygon: parseWaterloggedBoundary(areaId, areaRows), // 校验后的外环顶点，供最短距离计算。
+  }))
 }
 
 function parseWaterloggedBoundary(areaId: string, rows: CsvRow[]) {
@@ -263,22 +287,31 @@ function parseWaterloggedBoundary(areaId: string, rows: CsvRow[]) {
   return rows[0].fields.边界坐标 === undefined ? parseBoundary(rows, '顶点序号') : parseWaterloggedRing(areaId, rows)
 }
 
-export function spatialIssue(error: unknown, signal: AbortSignal) {
+export function spatialIssue(error: unknown, signal: AbortSignal): string {
   signal.throwIfAborted()
   return error instanceof Error && error.constructor === Error ? error.message : '静态资料处理失败'
 }
 
-export async function loadAssessmentSpatialData(mineContext: MineDataContext, workface: string) {
+type SpatialValue<T> = { value: T; reason?: never } | { value?: never; reason: string }
+export type AssessmentSpatialData = {
+  boundaries: SpatialValue<{ mineBoundary: XY[]; faceBoundary: XY[] }>
+  csv: (file: unknown, label: string, columns: string[]) => Promise<CsvRow[]>
+  read: <T>(load: () => Promise<T>) => Promise<SpatialValue<T>>
+  spatialFiles: () => SpatialFileSource[]
+}
+
+export async function loadAssessmentSpatialData(
+  mineContext: MineDataContext, workface: string,
+): Promise<AssessmentSpatialData> {
   const { mine, signal, readCsv } = mineContext
-  const sources: StaticResult['sources'] = []
-  async function csv(file: unknown, label: string, columns: string[]) {
-    return readCsv(file, label, columns, sources)
-  }
-  const read = async <T>(load: () => Promise<T>): Promise<SpatialValue<T>> => {
+  const filesRead = new Map<string, SpatialFileSource>()
+  const csv: AssessmentSpatialData['csv'] = (file, label, columns) =>
+    readCsv(file, label, columns, source => filesRead.set(JSON.stringify([source.file, source.sha256]), source))
+  const read: AssessmentSpatialData['read'] = async load => {
     try {
-      return { value: await load() }
+      return { value: await load() } // value 为校验后可供下游计算的空间资料。
     } catch (error) {
-      return { reason: spatialIssue(error, signal) }
+      return { reason: spatialIssue(error, signal) } // reason 为可报告的缺项原因，取消调用时向上抛出。
     }
   }
   const boundaries = await read(async () => {
@@ -288,12 +321,18 @@ export async function loadAssessmentSpatialData(mineContext: MineDataContext, wo
     if (!target) throw new Error('缺少目标工作面边界')
     const faceBoundary = parseBoundary(target, '顶点序号')
     if (!isPolygonContained(faceBoundary, mineBoundary)) throw new Error('目标工作面边界超出井田')
-    return { mineBoundary, faceBoundary }
+    return {
+      mineBoundary, // 井田有效外环，供富水性分区与绘图使用。
+      faceBoundary, // 目标工作面有效外环，用于面积、选孔与距离计算。
+    }
   })
-  return { boundaries, sources, csv, read }
+  return {
+    boundaries, // 校验通过的两个边界，或无法取得边界的原因。
+    csv, // 读取静态资料并登记实际文件来源。
+    read, // 执行空间资料读取，将普通失败转为可报告的缺项。
+    spatialFiles: () => Array.from(filesRead.values()), // 阶段结束后供研判入口取得去重的资料文件与哈希。
+  }
 }
-
-export type AssessmentSpatialData = Awaited<ReturnType<typeof loadAssessmentSpatialData>>
 
 // CSV 与坐标规范化
 
@@ -324,7 +363,10 @@ export function parseCsvRows(csvText: string, file: string, requiredColumns: str
   }
   return records.map(({ line, values }) => {
     if (values.length !== headers.length) throw new Error(`${file} 第${line}行字段数量与表头不一致`)
-    return { line, fields: Object.fromEntries(headers.map((field, index) => [field, values[index]])) }
+    return {
+      line, // 原始 CSV 的记录起始行号，用于报错定位。
+      fields: Object.fromEntries(headers.map((field, index) => [field, values[index]])), // 按表头索引的原始单元格值。
+    }
   })
 }
 
@@ -402,11 +444,9 @@ export function segmentsIntersect(a: XY, b: XY, c: XY, d: XY): boolean {
   )
 }
 function isValidPolygon(points: XY[]): boolean {
-  if (
-    points.length < 3 ||
-    points.some(p => !Number.isFinite(p[0]) || !Number.isFinite(p[1])) ||
-    calculatePolygonAreaM2(points) <= 1e-6
-  ) {
+  const areaM2 = calculatePolygonAreaM2(points)
+  if (points.length < 3 || !Number.isFinite(areaM2) || areaM2 <= 1e-6 ||
+      points.some(point => !Number.isFinite(point[0]) || !Number.isFinite(point[1]))) {
     return false
   }
   if (new Set(points.map(p => p.join(','))).size !== points.length) {

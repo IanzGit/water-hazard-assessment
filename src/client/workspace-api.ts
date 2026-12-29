@@ -61,6 +61,7 @@ export function findMatchingTaskReceipt(
       }
       const receipt = receiptsById.values().next().value
       if (!receipt || hasToolFailure) throw Error('会话未返回匹配的工具结果，请检查工具权限和会话回复。')
+      // 返回本轮唯一且匹配工具调用的快照回执，包含归属会话、轮次、请求与快照 ID。
       return receipt
     }
     if (event.data.turn !== turnStart.data.turn) continue
@@ -149,18 +150,24 @@ export async function submitWorkspaceTaskAndWaitForReceipt(
   })
 }
 
-export async function readSnapshot(receipt: WorkspaceTaskReceipt, signal: AbortSignal) {
+export async function readSnapshot(receipt: WorkspaceTaskReceipt, signal: AbortSignal): Promise<AssessmentSnapshot | MonitoringSnapshot> {
   if (receipt.job.mode === 'assessment') {
     const path = 'results/' + receipt.id
-    const data = await fetchWorkspaceResource<AssessmentSnapshot & { hasMaps: boolean }>(receipt.session, path, signal)
-    if (!matchesWorkspaceTask(data.job, receipt.job) || data.result.session !== receipt.session || data.result.workface !== receipt.job.workface)
+    const { job, session, assessment, hasMaps } = await fetchWorkspaceResource<
+      Pick<AssessmentSnapshot, 'job' | 'session' | 'assessment'> & { hasMaps: boolean }
+    >(receipt.session, path, signal)
+    if (!matchesWorkspaceTask(job, receipt.job) || session !== receipt.session || assessment.workfaceCode !== receipt.job.workface)
       throw Error('研判结果不匹配')
-    if (data.hasMaps) {
-      const { maps } = await fetchWorkspaceResource<Pick<AssessmentSnapshot, 'maps'>>(receipt.session, path + '/maps', signal)
-      if (!maps || maps.workface !== data.result.workface || maps.version !== 3) throw Error('研判图件不匹配')
-      data.maps = maps
+    const { maps } = hasMaps
+      ? await fetchWorkspaceResource<Pick<AssessmentSnapshot, 'maps'>>(receipt.session, path + '/maps', signal)
+      : { maps: null }
+    if (hasMaps && (!maps || maps.workface !== assessment.workfaceCode || maps.version !== 3)) throw Error('研判图件不匹配')
+    return {
+      job, // 与本次回执核对过的工作面研判请求。
+      session, // 与回执一致的根会话标识。
+      assessment, // 供工作台页面和报告复读的业务结果。
+      maps, // 已核对版本和工作面的独立图件，无图件时为空。
     }
-    return data
   }
   const readings: MonitoringSnapshot['readings'] = []
   let expectedReadingCount: number | undefined
@@ -172,7 +179,12 @@ export async function readSnapshot(receipt: WorkspaceTaskReceipt, signal: AbortS
     expectedReadingCount ??= page.total
     if (!Number.isSafeInteger(page.total) || page.total !== expectedReadingCount) throw Error('监测快照记录数不一致')
     readings.push(...page.readings)
-    if (readings.length === page.total) return { ...page, readings }
+    if (readings.length === page.total) return {
+      job: page.job, // 与回执匹配的监测请求。
+      fetchedAt: page.fetchedAt, // 工作台显示的原始查询时间。
+      unit: page.unit, // 单点历史的统一单位，当前值模式为 null。
+      readings, // 已读全的监测记录，供主页和历史详情显示。
+    }
     if (!page.readings.length || readings.length > page.total) throw Error('监测快照不完整')
   }
 }

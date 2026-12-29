@@ -48,7 +48,10 @@ export function RoofMaps({ session, roofMaps }: RoofMapsView) {
 export function deliveredView(event: any): RoofMapsView | undefined {
   const value = (businessResultMeta(event) as { coalWaterHazard?: Partial<RoofMapsView> } | undefined)?.coalWaterHazard
   return typeof value?.session === 'string' && typeof value.roofMaps === 'string'
-    ? { session: value.session, roofMaps: value.roofMaps }
+    ? {
+      session: value.session, // 图件归属的根会话，过滤其他会话的事件。
+      roofMaps: value.roofMaps, // 领取本次聊天图件的票据。
+    }
     : undefined
 }
 

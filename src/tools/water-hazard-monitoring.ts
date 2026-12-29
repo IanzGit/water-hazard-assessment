@@ -3,11 +3,10 @@ import { saveToolResultOnce } from '../../../../shared/runtime/tools.ts'
 import type { Execution } from '../../../../shared/plugin-contract.ts'
 import { createMonitoringAccess, queryMonitoring, validateMonitoringQuery } from '../services/roof-water-warning/dynamic-assessment.ts'
 import { loadMineDataContext, loadMonitoringStationRows, type RoofWarningSettings } from '../services/roof-water-warning/mine-data.ts'
-import { MONITORING_TOOL_NAME, type WorkspaceTaskReceipt, type MonitoringQuery } from '../contracts.ts'
+import { MONITORING_TOOL_NAME, type MonitoringToolResult, type MonitoringQuery } from '../contracts.ts'
 
-type MonitoringToolDelivery = { receipt: WorkspaceTaskReceipt; summary: string }
-function presentationMeta(_: unknown, value: MonitoringToolDelivery) {
-  return { waterWorkspace: value.receipt }
+function presentationMeta(_: unknown, value: MonitoringToolResult) {
+  return { waterWorkspace: value.receipt } // DSH 事件携带快照回执，供工作台匹配本次查询。
 }
 export const monitoringTool = {
   capability: {
@@ -31,7 +30,7 @@ export const monitoringTool = {
     },
   },
   validate: validateMonitoringQuery,
-  async execute(ctx: any, config: RoofWarningSettings, job: MonitoringQuery, exec: Execution): Promise<MonitoringToolDelivery> {
+  async execute(ctx: any, config: RoofWarningSettings, job: MonitoringQuery, exec: Execution): Promise<MonitoringToolResult> {
     const owner = await authorizeTool(ctx.shellRuntime, exec, MONITORING_TOOL_NAME)
     const { session, run, task } = ctx.analysis.taskIdentity(exec.agent)
     if (owner.appId !== config.appId || owner.sessionId !== session || session !== task)
@@ -40,26 +39,30 @@ export const monitoringTool = {
     const stationCodes = (await loadMonitoringStationRows(mineContext)).map(row => row.fields.平台点号)
     const monitoringAccess = createMonitoringAccess(ctx, exec, MONITORING_TOOL_NAME)
     const snapshot = await queryMonitoring(mineContext.mine, stationCodes, job, monitoringAccess.read, exec.signal)
-    await monitoringAccess.authorizeSources()
     await authorizeTool(ctx.shellRuntime, exec, MONITORING_TOOL_NAME)
+    await monitoringAccess.authorizeSources()
     exec.signal.throwIfAborted()
+    const source = monitoringAccess.buildSource()
+    if (!source) throw Error('监测查询缺少来源记录')
     const receipt = ctx.coalWaterHazard.snapshots.publish(owner, run, snapshot)
     const validReadingCount = snapshot.readings.filter((r) => r.status === '有效').length
-    const value = {
-      receipt,
-      summary:
-        '水害监测查询已完成，' + snapshot.readings.length + ' 条记录中有效 '  + validReadingCount + ' 条。请在水害研判页面查看。',
+    const toolResult: MonitoringToolResult = {
+      receipt, // 工作台用此回执读取当前或历史监测快照。
+      // 供聊天渲染的完成提示，包含记录总数和有效记录数。
+      summary: `水害监测查询已完成，${snapshot.readings.length} 条记录中有效 ${validReadingCount} 条。请在水害研判页面查看。`,
+      source, // 本次实际监测请求及完整性记录，供任务溯源。
     }
     await saveToolResultOnce(
-      ctx.analysis,
-      { ...exec, name: MONITORING_TOOL_NAME },
-      { ...value, source: monitoringAccess.buildSource() },
-      presentationMeta(job, value),
+      ctx.analysis, { ...exec, name: MONITORING_TOOL_NAME }, toolResult, presentationMeta(job, toolResult),
     )
-    return value
+    // DSH 任务保存与工具响应共用上面逐项定义的交付对象。
+    return toolResult
   },
   presentationMeta,
-  render(_: unknown, value: MonitoringToolDelivery) {
-    return [{ type: 'text', text: value.summary }]
+  render(_: unknown, value: MonitoringToolResult) {
+    return [{
+      type: 'text', // DSH 的文本结果块。
+      text: value.summary, // 聊天只显示查询摘要，测点读数由工作台读取。
+    }]
   },
 }

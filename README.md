@@ -40,6 +40,8 @@
 
 按所请求的每个代表值判断完成情况。全部取得为完成，仅取得一部分为部分完成，没有有效代表值为无法评估。原始采样不计成果，缺项不表示无风险。DSH 任务结果保留来源与图件引用，不保存逐格明细或提供 CSV 下载。图件限同一应用、用户及会话在 60 秒内领取一次，历史消息不重新取图。
 
+研判工具的 `assessment` 是单次结构化业务结果，`answer` 是由该结果生成的聊天正文。工作台保存同一份业务结果及独立图件。查阅和导出复读已授权快照。完整字段、空值约定和来源记录见[业务结果与交付结构](docs/implementation-plan.md#业务结果与交付结构)。
+
 ## 现场配置
 
 维护 [mines.yaml](mines.yaml) 和[空间资料](src/services/roof-water-warning/data)。单矿部署，可登记多个工作面。每面配置煤厚、保护对象及试算参数。积水区、钻孔和工作面边界统一采用 **X 东向、Y 北向，单位米**。CSV 规格及判定规则见[综合评估实施方案](docs/implementation-plan.md#综合评估增量实施方案)。
@@ -77,7 +79,7 @@ pnpm --filter @coal/water-hazard-assessment test:workspace
 pnpm --filter @coal/water-hazard-assessment test:browser
 ```
 
-测试使用本地 CSV 和模拟历史响应。`test:workspace` 从 DSH 平台的 `apps/web` 读取 Playwright，平台目录默认按应用安装位置推导，也可设置 `DSH_PLATFORM_ROOT`。它在 Chromium 加载已构建的客户端，模拟会话事件和上游，检查地图、四种时间范围、同轮结果、HTML、A4 打印、窄屏、刷新及撤权。设置 `WH_VERIFY_DELAY=1` 可额外等待 61 秒再导出。真实环境须单独核对模型是否调用匹配的工具、平台数据口径与权限，检查无工具、撤权、跨用户及切换会话时不会返回其他结果。
+测试使用本地 CSV 和模拟历史响应。`test:workspace` 从 DSH 平台的 `apps/web` 读取 Playwright，平台目录默认按应用安装位置推导，也可设置 `DSH_PLATFORM_ROOT`。它在 Chromium 加载已构建的客户端，模拟会话事件和上游，检查地图、四种时间范围、任务存档与工具返回一致、同轮结论、HTML、A4 打印、窄屏、刷新及撤权。设置 `WH_VERIFY_DELAY=1` 可额外等待 61 秒再导出。真实环境须单独核对模型是否调用匹配的工具、平台数据口径与权限，检查无工具、撤权、跨用户及切换会话时不会返回其他结果。
 
 `test:browser` 用于原聊天图件。浏览器夹具只监听回环地址，打开终端给出的 URL，核对三图和图例。缩窄窗口应自动换行，切换会话后不显示旧图，刷新已领取的地址不补图。点击“新研判”可再次验证。用 Ctrl+C 停止。
 

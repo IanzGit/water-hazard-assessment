@@ -8,7 +8,7 @@ import { roofWaterWarningTool as tool } from '../src/tools/analyze-roof-water-wa
 import { createRoofMapsStore } from '../src/host.ts'
 import { visibleViews } from '../src/client.ts'
 import { STATIC_CSV_SOURCE_DIR } from '../src/contracts.ts'
-import type { RoofWarningArgs, RoofWarningResult } from '../src/contracts.ts'
+import type { RoofWarningArgs, RoofWarningToolResult } from '../src/contracts.ts'
 
 const workface = 'I040206'
 const source = 'mcp__control-platform__geology'
@@ -37,7 +37,7 @@ async function configured(t: TestContext, customize = (yaml: string) => yaml) {
 
 function fixture() {
   const store = createRoofMapsStore()
-  const saved: { value: RoofWarningResult; meta: unknown }[] = []
+  const saved: { value: RoofWarningToolResult; meta: unknown }[] = []
   const calls: string[] = []
   const revoked = new Set<string>()
   const controller = new AbortController()
@@ -87,30 +87,34 @@ test('工具只接受一个工作面和单时刻，旧参数以及模型传入�
 test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，跳过矩阵', async t => {
   const f = fixture()
   const result = await f.run(args,await configured(t))
-  assert.equal(result.scope,'full')
-  assert.ok(result.assessmentTime)
-  assert.equal(result.status,'部分完成')
-  assert.equal(result.static?.indicators.length,3)
-  assert.equal(result.dynamic?.length,6)
-  assert.ok(!result.monitoringSource?.apis.includes('/Monitor/MPoint/GetPointInfo'))
-  assert.equal(result.dynamic?.find(i => i.metric === 'borehole')?.value,0.5)
-  assert.equal(result.static && 'mapData' in result.static,false)
-  assert.equal(result.comprehensive?.method,'emergency')
-  if (result.comprehensive?.method === 'emergency') assert.equal(result.comprehensive.rule,'R1')
+  assert.equal(result.assessment.assessmentScope,'full')
+  assert.ok(result.assessment.assessmentTime)
+  assert.equal(result.assessment.assessmentStatus,'部分完成')
+  assert.equal(Object.keys(result.assessment.staticAssessment?.partitionResults ?? {}).length,3)
+  assert.ok(result.assessment.dynamicAssessment?.rainfall12h)
+  assert.ok(result.assessment.dynamicAssessment?.drainage)
+  assert.ok(!result.assessment.sources.monitoringSources?.requests.some(request => request.path === '/Monitor/MPoint/GetPointInfo'))
+  assert.equal(result.assessment.dynamicAssessment?.boreholeWaterLevel.waterLevelDropM,0.5)
+  assert.equal(result.assessment.staticAssessment && 'mapData' in result.assessment.staticAssessment,false)
+  assert.equal(result.assessment.comprehensiveAssessment?.method,'emergency')
+  if (result.assessment.comprehensiveAssessment?.method === 'emergency') assert.equal(result.assessment.comprehensiveAssessment.emergencyRule?.id,'R1')
   assert.match(result.answer,/红色预警 · R1/)
   assert.match(result.answer,/跳过乘积矩阵/)
   assert.doesNotMatch(result.answer,/评分项|CSV|分析阶段状态|artifact|18415640|下载/)
   assert.deepEqual(tool.render({},result),[{ type:'text',text:result.answer }])
+  assert.deepEqual(f.saved[0].value, result)
+  assert.equal(result.assessment.sources.spatialFiles.length, 6)
+  assert.ok(result.assessment.sources.spatialFiles.every(file => /^[a-f0-9]{64}$/.test(file.sha256)))
   assert.deepEqual(f.saved[0].meta,{ coalWaterHazard: { session:'root', roofMaps:result.roofMaps } })
 })
 
 test('仅静态不接入平台，图件按应用、用户、会话校验，领取一次，历史切换不串图', async () => {
   const f = fixture()
   const result = await f.run({ workface, scope:'static' })
-  assert.equal(result.status,'完成')
-  assert.equal(result.assessmentTime,undefined)
-  assert.equal(result.dynamic,undefined)
-  assert.equal(result.comprehensive,undefined)
+  assert.equal(result.assessment.assessmentStatus,'完成')
+  assert.equal(result.assessment.assessmentTime,null)
+  assert.equal(result.assessment.dynamicAssessment,null)
+  assert.equal(result.assessment.comprehensiveAssessment,null)
   assert.equal(f.calls.length,0)
   const id = result.roofMaps!
   for (const key of ['appId','sessionId','userId']) assert.equal(f.store.take({ ...owner, [key]:'other' }, id),undefined)
@@ -134,7 +138,7 @@ test('图件发布失败保留文字，60 秒后不能再领图', async t => {
   const result = await f.run({ workface, scope:'static' })
   assert.match(result.answer,/图件交付失败/)
   assert.doesNotMatch(result.answer,/private/)
-  assert.equal(result.static?.indicators[0].grade,5)
+  assert.equal(result.assessment.staticAssessment?.partitionResults.waterRichness.grade,5)
 })
 
 test('仅动态只用选孔所需空间资料，Z6 成果保留，同一任务调用只保存一次', async t => {
@@ -142,15 +146,15 @@ test('仅动态只用选孔所需空间资料，Z6 成果保留，同一任务�
   const input = { ...args, scope:'dynamic' } as const
   const settings = await configured(t)
   const result = await f.run(input,settings)
-  assert.equal(result.static,undefined)
-  assert.equal(result.comprehensive,undefined)
-  assert.equal(result.dynamic?.find(i => i.metric === 'borehole')?.value,0.5)
-  assert.equal(result.spatialSources?.length,3)
-  assert.ok(result.spatialSources?.some(i => i.file.includes('水文监测点坐标')))
-  assert.ok(result.spatialSources?.every(i => !i.file.includes('煤厚') && !i.file.includes('单位涌水量')))
-  assert.equal(result.status,'部分完成')
-  assert.ok(!result.monitoringSource?.apis.includes('/Monitor/MPoint/GetPointInfo'))
-  assert.ok(result.monitoringSource?.requests.every(r => r.complete))
+  assert.equal(result.assessment.staticAssessment,null)
+  assert.equal(result.assessment.comprehensiveAssessment,null)
+  assert.equal(result.assessment.dynamicAssessment?.boreholeWaterLevel.waterLevelDropM,0.5)
+  assert.equal(result.assessment.sources.spatialFiles?.length,3)
+  assert.ok(result.assessment.sources.spatialFiles?.some(i => i.file.includes('水文监测点坐标')))
+  assert.ok(result.assessment.sources.spatialFiles?.every(i => !i.file.includes('煤厚') && !i.file.includes('单位涌水量')))
+  assert.equal(result.assessment.assessmentStatus,'部分完成')
+  assert.ok(!result.assessment.sources.monitoringSources?.requests.some(request => request.path === '/Monitor/MPoint/GetPointInfo'))
+  assert.ok(result.assessment.sources.monitoringSources?.requests.every(r => r.complete))
   assert.match(result.answer,/64018101860205MN050226000004WaterLevel/)
   assert.match(result.answer,/无法评级/)
   f.exec.agent.session.seq++
@@ -163,8 +167,8 @@ test('请求未登记工作面、矿井不符或部署不允许均不得取数',
     const f = fixture()
     const settings = { ...config, allowedMineIds: input.mine || input.workface !== workface ? ['hongliu'] : ['other'] }
     const result = await f.run(input,settings)
-    assert.equal(result.status,'无法评估')
-    assert.equal(result.static,undefined)
+    assert.equal(result.assessment.assessmentStatus,'无法评估')
+    assert.equal(result.assessment.staticAssessment,null)
     assert.equal(f.calls.length,0)
   }
 })
@@ -173,12 +177,23 @@ test('来源撤权剔除动态结果，保留独立静态成果，工具撤权�
   const f = fixture()
   f.revoked.add(source)
   const result = await f.run(args,await configured(t))
-  assert.equal(result.status,'部分完成')
-  assert.equal(result.static?.indicators.length,3)
-  assert.equal(result.monitoringSource,undefined)
-  assert.doesNotMatch(JSON.stringify(result.dynamic),/Z6 监测孔|1000/)
-  assert.match(result.comprehensive?.missing.join('\n') ?? '',/长观孔水位：.*未获授权/)
+  assert.equal(result.assessment.assessmentStatus,'部分完成')
+  assert.equal(Object.keys(result.assessment.staticAssessment?.partitionResults ?? {}).length,3)
+  assert.equal(result.assessment.sources.monitoringSources,null)
+  assert.doesNotMatch(JSON.stringify(result.assessment.dynamicAssessment),/Z6 监测孔|"waterLevelM":1000/)
+  assert.equal(result.assessment.dynamicAssessment?.sourceStatus, 'unauthorized')
+  assert.equal(result.assessment.dynamicAssessment?.boreholeWaterLevel.latestReading, null)
+  assert.match(result.assessment.comprehensiveAssessment?.missingIndicators.find(indicator => indicator.id === 'C4')?.unavailableReason ?? '', /未获授权/)
   assert.match(result.answer,/未获授权/)
+  const revokedBeforeDelivery = fixture()
+  let sourceChecks = 0
+  revokedBeforeDelivery.ctx.shellRuntime.authorize = async (_session, _kind, name) => {
+    if (name === source && ++sourceChecks > 1) throw Error('交付前已撤权')
+  }
+  revokedBeforeDelivery.ctx.coalWaterHazard.roofMaps.publish = () => assert.fail('撤权后不得发布图件')
+  await assert.rejects(revokedBeforeDelivery.run(args), /交付前已撤权/)
+  assert.equal(revokedBeforeDelivery.saved.length, 0)
+
   const denied = fixture()
   denied.revoked.add(tool.capability.name)
   await assert.rejects(denied.run(args), /撤权/)
@@ -197,11 +212,11 @@ test('无原始资料时无法评估，默认按启动时刻执行完整评估',
   f.revoked.add(source)
   const result = await f.run({ workface }, { ...config, staticDataDir:resolve('test/absent') })
   const end = Date.now()
-  const instant = Date.parse(result.assessmentTime!.replace(' ', 'T') + '+08:00')
+  const instant = Date.parse(result.assessment.assessmentTime!.replace(' ', 'T') + '+08:00')
   assert.ok(instant <= end && instant > start - 1000)
-  assert.equal(result.status,'无法评估')
-  assert.equal(result.scope,'full')
-  assert.equal(result.comprehensive?.method, 'unavailable')
+  assert.equal(result.assessment.assessmentStatus,'无法评估')
+  assert.equal(result.assessment.assessmentScope,'full')
+  assert.equal(result.assessment.comprehensiveAssessment?.method, 'unavailable')
   assert.match(result.answer, /综合等级无法确定/)
   assert.match(result.answer,/动态指标均无法评估/)
 })
@@ -245,26 +260,32 @@ test('动态交付六个数值，基线不足仅影响水位等级，缺一个�
   }
   const input = { ...args, scope:'dynamic' } as const
   const full = await f.run(input,settings)
-  assert.equal(full.status,'完成')
-  assert.deepEqual(full.dynamic?.map(i => [i.metric,i.value]),[
-    ['rainfall',18],['rainfall',36],['rainfall',72],['inflow',0],['drainage',1],['borehole',0.5],
-  ])
-  assert.equal(full.monitoringSource?.requests.filter(r => r.action === 'water-hourly-history').length,1)
-  assert.ok(full.monitoringSource?.data_access.includes('water-point-realtime'))
+  assert.equal(full.assessment.assessmentStatus,'完成')
+  const dynamicAmounts = (delivery: RoofWarningToolResult) => {
+    const dynamic = delivery.assessment.dynamicAssessment
+    assert.ok(dynamic)
+    return [dynamic.rainfall3h.cumulativeRainfallMm, dynamic.rainfall6h.cumulativeRainfallMm, dynamic.rainfall12h.cumulativeRainfallMm,
+      dynamic.inflow.increasePercent, dynamic.drainage.dailyDrainageM3, dynamic.boreholeWaterLevel.waterLevelDropM]
+  }
+  assert.deepEqual(dynamicAmounts(full), [18,36,72,0,1,0.5])
+  assert.equal(full.assessment.sources.monitoringSources?.requests.filter(r => r.action === 'water-hourly-history').length,1)
+  assert.ok(full.assessment.sources.monitoringSources?.requests.some(request => request.action === 'water-point-realtime'))
   assert.match(full.answer,/分钟雨强积分/)
   assert.doesNotMatch(full.answer,/持续性需人工确认/)
-  assert.equal(full.dynamic?.find(i => i.metric === 'borehole')?.grade,undefined)
+  assert.equal(full.assessment.dynamicAssessment?.boreholeWaterLevel.warningGrade,null)
   gap = true
   f.exec.callId = 'missing'
   const partial = await f.run(input,settings)
-  assert.equal(partial.status,'部分完成')
-  assert.deepEqual(partial.dynamic?.map(i => i.value),[18,36,undefined,0,1,0.5])
+  assert.equal(partial.assessment.assessmentStatus,'部分完成')
+  assert.deepEqual(dynamicAmounts(partial),[18,36,null,0,1,0.5])
   t.mock.timers.enable({ apis:['Date'], now:new Date('2025-06-15T14:35:00+08:00') })
   dry = true
   f.exec.callId = 'dry'
   const clear = await f.run({ workface, scope:'dynamic' },settings)
-  assert.equal(clear.status,'完成')
-  assert.deepEqual(clear.dynamic?.slice(0,3).map(i => [i.value,i.rainBand]),[[0,0],[0,0],[0,0]])
+  assert.equal(clear.assessment.assessmentStatus,'完成')
+  assert.deepEqual(dynamicAmounts(clear), [0,0,0,0,1,0.5])
+  const { rainfall3h, rainfall6h, rainfall12h } = clear.assessment.dynamicAssessment!
+  assert.deepEqual([rainfall3h.rainfallCondition, rainfall6h.rainfallCondition, rainfall12h.rainfallCondition], [0,0,0])
 })
 
 test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急条件', async t => {
@@ -327,14 +348,14 @@ test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急�
     return { source:{ complete:true },rows }
   }
   const result = await f.run(args,{ ...settings,staticDataDir:files })
-  assert.equal(result.comprehensive?.method,'matrix')
-  if (result.comprehensive?.method === 'matrix') {
-    assert.equal(result.comprehensive.risk,8)
-    assert.equal(result.comprehensive.grade,3)
-    assert.equal(result.comprehensive.waterSourceIndex,.787)
-    assert.deepEqual(result.comprehensive.scores.map(s => s.id),['C1','C3','C4','C5','C6'])
-    assert.equal(result.comprehensive.scores.find(s => s.id === 'C4')?.score,0)
-    assert.ok(result.comprehensive.uncheckedRules.includes('R1'))
+  assert.equal(result.assessment.comprehensiveAssessment?.method,'matrix')
+  if (result.assessment.comprehensiveAssessment?.method === 'matrix') {
+    assert.equal(result.assessment.comprehensiveAssessment.matrixResult?.comprehensiveRiskScore,8)
+    assert.equal(result.assessment.comprehensiveAssessment.warningGrade,3)
+    assert.equal(result.assessment.comprehensiveAssessment.matrixResult?.waterSourceIndex,.787)
+    assert.deepEqual(Object.keys(result.assessment.comprehensiveAssessment.matrixResult?.scores ?? {}),['C1','C3','C4','C5','C6'])
+    assert.equal(result.assessment.comprehensiveAssessment.matrixResult?.scores.C4.score,0)
+    assert.ok(result.assessment.comprehensiveAssessment.uncheckedRules.includes('R1'))
   }
   assert.match(result.answer,/橙色预警 · 乘积矩阵/)
   assert.match(result.answer,/C1 富水性/)
@@ -343,28 +364,28 @@ test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急�
   assert.doesNotMatch(result.answer,/C2|水压/)
   assert.doesNotMatch(await readFile(resolve('mines.yaml'), 'utf8'), /C2|水压|waterPressure/)
   assert.match(result.answer,/涌水量增幅/)
-  assert.equal(result.distance?.value?.distanceM,0)
+  assert.equal(result.assessment.waterloggedAreaAssessment?.distanceM,0)
   includeRain = true
   f.exec.callId = 'with-rain'
   const withRain = await f.run(args,{ ...settings,staticDataDir:files })
-  assert.equal(withRain.dynamic?.find(i => i.metric === 'rainfall')?.rainBand,4)
-  assert.deepEqual(withRain.comprehensive,result.comprehensive)
+  assert.equal(withRain.assessment.dynamicAssessment?.rainfall3h.rainfallCondition,4)
+  assert.deepEqual(withRain.assessment.comprehensiveAssessment,result.assessment.comprehensiveAssessment)
   includeDrainage = true
   f.exec.callId = 'with-drainage'
   const withDrainage = await f.run(args,{ ...settings,staticDataDir:files })
-  assert.equal(withDrainage.dynamic?.find(i => i.metric === 'drainage')?.grade,4)
+  assert.equal(withDrainage.assessment.dynamicAssessment?.drainage.warningGrade,4)
   assert.match(withDrainage.answer,/96390 m³.*红色.*实际采集时间 2025-06-15 14:35:00/)
-  assert.deepEqual(withDrainage.comprehensive,result.comprehensive)
+  assert.deepEqual(withDrainage.assessment.comprehensiveAssessment,result.assessment.comprehensiveAssessment)
   inflowStatus = 1
   f.exec.callId = 'red-inflow'
   const redInflow = await f.run(args,{ ...settings,staticDataDir:files })
-  assert.equal(redInflow.dynamic?.find(i => i.metric === 'inflow')?.value,100)
-  assert.equal(redInflow.comprehensive?.method,'emergency')
-  if (redInflow.comprehensive?.method === 'emergency') assert.equal(redInflow.comprehensive.rule,'R1')
+  assert.equal(redInflow.assessment.dynamicAssessment?.inflow.increasePercent,100)
+  assert.equal(redInflow.assessment.comprehensiveAssessment?.method,'emergency')
+  if (redInflow.assessment.comprehensiveAssessment?.method === 'emergency') assert.equal(redInflow.assessment.comprehensiveAssessment.emergencyRule?.id,'R1')
   inflowStatus = 2
   f.exec.callId = 'invalid-inflow-hour'
   const missingInflow = await f.run(args,{ ...settings,staticDataDir:files })
-  assert.equal(missingInflow.dynamic?.find(i => i.metric === 'inflow')?.grade,undefined)
-  assert.equal(missingInflow.comprehensive?.method,'matrix')
-  assert.ok(missingInflow.comprehensive?.uncheckedRules.includes('R1'))
+  assert.equal(missingInflow.assessment.dynamicAssessment?.inflow.warningGrade,null)
+  assert.equal(missingInflow.assessment.comprehensiveAssessment?.method,'matrix')
+  assert.ok(missingInflow.assessment.comprehensiveAssessment?.uncheckedRules.includes('R1'))
 })

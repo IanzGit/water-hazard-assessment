@@ -72,14 +72,17 @@ function mock({ action, params }) {
   return rows
 }
 let assessmentDelivery
+const savedResults = []
+let geologyDenied = false
+let monitoringRequestCount = 0
 let turn = 0,
   denied = false
 const snapshots = createSnapshots()
 const runtime = {
   binding: async (id) => ({ ...owner, sessionId: id }),
   rootOf: () => owner,
-  authorize: async () => {
-    if (denied) throw Error('已撤权')
+  authorize: async (_session, _kind, tool) => {
+    if (denied || (geologyDenied && tool === 'mcp__control-platform__geology')) throw Error('已撤权')
   },
 }
 const ctx = {
@@ -87,12 +90,15 @@ const ctx = {
   coalWaterHazard: { snapshots, roofMaps: createRoofMapsStore() },
   analysis: {
     taskIdentity: () => ({ session: 'root', task: 'root', run: String(turn) }),
-    taskResults: { list: async () => [], save: async () => {} },
+    taskResults: { list: async () => savedResults, save: async record => savedResults.push(record) },
   },
   coalApplication: {
     services: {
       forPlugin: () => ({
-        call: async (_id, _v, _op, q) => ({ source: { complete: true }, rows: mock(q.arguments) }),
+        call: async (_id, _v, _op, q) => {
+          monitoringRequestCount++
+          return { source: { complete: true }, rows: mock(q.arguments) }
+        },
       }),
     },
   },
@@ -155,6 +161,7 @@ const browser = await chromium.launch({ headless: true })
 try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
+  const origin = 'http://127.0.0.1:' + server.address().port
   const page = await browser.newPage({ viewport: { width: 1410, height: 850 } })
   await page.addInitScript(() => {
     // 固定打印视图留待核对。PDF 由同一份离线 HTML 的 Chromium 打印生成。
@@ -177,14 +184,23 @@ try {
       agent: { session: { seq: turn }, ctx: { tools: { get: () => true } } },
     }
     const value = await tool.execute(ctx, config, args, exec)
-    if (value.roofMaps) assessmentDelivery = value
+    assert.deepEqual(savedResults.at(-1).value, value)
+    if (value.roofMaps) {
+      assessmentDelivery = value
+      const snapshot = snapshots.get(owner, value.receipt.id)
+      assert.deepEqual(Object.keys(snapshot).sort(), ['assessment', 'job', 'maps', 'session'])
+      assert.deepEqual(snapshot.assessment, value.assessment)
+    } else {
+      assert.ok(value.source.requests.length)
+      assert.equal('readings' in value, false)
+    }
     return { meta: tool.presentationMeta(args, value), run: turn, toolName: tool.capability.name, args }
   })
   const shot = async (name) => {
     if (process.env.WH_PREVIEW) await page.screenshot({ path: join(process.env.WH_PREVIEW, name + '.png') })
   }
   const click = (name) => page.getByRole('button', { name, exact: true }).click()
-  await page.goto('http://127.0.0.1:' + server.address().port)
+  await page.goto(origin)
   await page.locator('.sensor').first().waitFor()
   assert.equal(await page.locator('.sensor').count(), 4)
   assert.equal(await page.locator('[data-point]').count(), 11)
@@ -226,9 +242,12 @@ try {
   await click('关闭')
   await click('开始研判')
   await page.locator('.overview').waitFor()
+  const requestCountAfterAssessment = monitoringRequestCount
   const overviewConclusion = await page.locator('.overview .summary').innerText()
   assert.match(overviewConclusion, /红色预警/)
   assert.match(overviewConclusion, /紧急规则 R1/)
+  assert.match(assessmentDelivery.answer, /红色预警 · R1/)
+  assert.ok(overviewConclusion.includes(assessmentDelivery.assessment.assessmentStatus))
   await shot('overview')
   await click('分析报告')
   await page.locator('article canvas').first().waitFor()
@@ -265,6 +284,15 @@ try {
   assert.equal(await printFrame.locator('article .summary').innerText(), overviewConclusion)
   assert.equal(await printFrame.locator('figure img').count(), 3)
   assert.equal(await printFrame.locator('details[open]').count(), 3)
+  geologyDenied = true
+  const snapshotPath = WORKSPACE_ROUTE + '/results/' + assessmentDelivery.receipt.id
+  for (const path of [snapshotPath, snapshotPath + '/maps']) {
+    const response = await page.request.get(origin + path + '?session=root')
+    assert.equal(response.status(), 404)
+  }
+  await click('下载 HTML')
+  await page.getByRole('alert').filter({ hasText: '导出失败' }).waitFor()
+  geologyDenied = false
   assert.equal(turn, 6)
   await page.reload()
   await page.locator('.overview').waitFor()
@@ -273,6 +301,7 @@ try {
   await page.locator('.overview').waitFor()
   await click('返回首页')
   assert.equal(turn, 6)
+  assert.equal(monitoringRequestCount, requestCountAfterAssessment)
   await page.setViewportSize({ width: 390, height: 850 })
   await page.locator('.geo').waitFor()
   await shot('mobile')

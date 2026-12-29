@@ -1,15 +1,11 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises'
-import type { XY, Bounds, GridLayout, StaticMapKind, RoofMapDto, RoofMapsDto,
-  StaticIndicator, BoreholeSelection, LocatedBorehole, WaterloggedDistance } from '../../contracts.ts'
+import { STATIC_ZONE_DEFINITIONS, type XY, type Bounds, type GridLayout, type StaticMapKind,
+  type RoofMapDto, type RoofMapsDto, type StaticAssessmentResult, type BoreholeSelection,
+  type WaterloggedAreaAssessment } from '../../contracts.ts'
 import { asRecord, parseCoordinates, parseCsvNumber, readWaterloggedBoundaries, validateUniqueValues,
   calculatePolygonAreaM2, cross, isInsidePolygon, segmentsIntersect, isPointInPolygonOrOnBoundary,
   spatialIssue, type MineConfig, type AssessmentSpatialData } from './mine-data.ts'
-
-const STATIC_ZONE_DEFINITIONS = {
-  richness: { title: '富水性', unit: 'L/(s·m)', levels: ['弱富水区', '较弱富水区', '一般富水区', '较强富水区', '富水区'] },
-  channel: { title: '导水通道', unit: 'm', levels: ['无导通', '弱导通', '中等导通', '强导通', '极强导通'] },
-  hazard: { title: '静态危险性', unit: '', levels: ['相对安全区', '较安全区', '过渡区', '较危险区', '危险区'] },
-}
+import { distanceWarningGrade } from './comprehensive-assessment.ts'
 
 type SpecificCapacityPoint = { eastingM: number; northingM: number; specificCapacity: number }
 type ThicknessSample = { eastingM: number; thicknessM: number }
@@ -17,174 +13,244 @@ type ZoneValue = { index: number; areaM2: number; value: number }
 
 export async function analyzeStaticWaterHazard(
   mine: MineConfig, workface: string, spatial: AssessmentSpatialData, signal: AbortSignal,
-) {
+): Promise<StaticAssessmentResult & { mapData: RoofMapsDto | null }> {
   const registeredWorkface = mine.workfaces[workface]
-  const { boundaries, sources, csv } = spatial
-  const basis: string[] = []
-  const maps: RoofMapDto[] = []
-  if (!boundaries.value) {
-    return {
-      areaM2: 0, sources, basis,
-      indicatorsByKind: {
-        richness: summarizeZone('richness', [], boundaries.reason),
-        channel: summarizeZone('channel', [], boundaries.reason),
-        hazard: summarizeZone('hazard', [], boundaries.reason),
-      },
-    }
-  }
-  const { mineBoundary, faceBoundary } = boundaries.value
-  const areaM2 = calculatePolygonAreaM2(faceBoundary)
+  const { fractureMiningRatio, protectionFactor, spacingM, aquifer, richnessWeight, channelWeight } = registeredWorkface
+  const { boundaries, csv } = spatial
+  const workfaceAreaM2 = boundaries.value ? calculatePolygonAreaM2(boundaries.value.faceBoundary) : null
+  const hasValidHazardWeights = positive(richnessWeight) && positive(channelWeight) &&
+    Math.abs(richnessWeight + channelWeight - 1) < 1e-12
 
-  function summarizeAndAddMap(kind: StaticMapKind, cells: ZoneValue[], grid?: GridLayout, reason?: string, coveredEastings?: [number, number]) {
-    if (grid && cells.length) {
-      const grades = new Array<number>(grid.rows * grid.columns).fill(0)
-      for (const { index, value } of cells) grades[index] = zoneGrade(kind, value)
-      const { title, levels } = STATIC_ZONE_DEFINITIONS[kind]
-      maps.push({ kind, title: title + '分区图', levels, grid, grades,
-        ...(coveredEastings ? { coveredEastings } : {}) })
-    }
-    return summarizeZone(kind, cells, reason)
-  }
-
-  // 井田图按井田裁剪，指标的权重只取同一网格与目标工作面的相交面积。
+  const richnessCells: ZoneValue[] = []
+  const channelCells: ZoneValue[] = []
+  const hazardCells: ZoneValue[] = []
+  let richnessGrid: GridLayout | null = null
+  let workfaceGrid: GridLayout | null = null
+  let coveredEastings: [number, number] | null = null
+  let boreholeMarkers: RoofMapsDto['samples'] = []
   let predictSpecificCapacity: ReturnType<typeof buildRichnessModel> | undefined
-  let richness: StaticIndicator
-  const boreholeMarkers: RoofMapsDto['samples'] = []
-  try {
-    const rows = await csv(mine.specificCapacityFile, '富水性钻孔', ['编号', 'X', 'Y', 'q'])
-    const samples = rows.map(row => {
-      const specificCapacity = parseCsvNumber(row, 'q')
-      if (!row.fields.编号 || specificCapacity < 0) throw new Error(`第${row.line}行钻孔编号缺失或 q 为负`)
-      const [eastingM, northingM] = parseCoordinates(row, 'X', 'Y')
-      return { id: row.fields.编号, eastingM, northingM, specificCapacity }
-    })
-    validateUniqueValues(samples.map(p => p.id), '钻孔编号')
-    validateUniqueValues(samples.map(p => [p.eastingM, p.northingM].join(',')), '钻孔坐标')
-    predictSpecificCapacity = buildRichnessModel(samples)
-    for (const sample of samples) boreholeMarkers.push({ id: sample.id, point: [sample.eastingM, sample.northingM] })
-    const mineGrid = buildGridLayout(calculateBounds(mineBoundary))
-    const workfaceAreaByCellM2 = new Map((await buildClippedGridCells(mineGrid, faceBoundary, signal))
-      .map(cell => [cell.index, cell.clippedAreaM2]))
-    const richnessCells: ZoneValue[] = []
-    for (const cell of await buildClippedGridCells(mineGrid, mineBoundary, signal)) {
-      const specificCapacity = predictSpecificCapacity(cell.calculationPoint)
-      if (specificCapacity !== undefined) richnessCells.push({
-        index: cell.index, areaM2: workfaceAreaByCellM2.get(cell.index) ?? 0, value: specificCapacity,
+  let richnessIssue = boundaries.reason ?? null
+  let channelIssue = boundaries.reason ?? null
+  let hazardIssue = boundaries.reason ?? null
+
+  if (boundaries.value) {
+    const { mineBoundary, faceBoundary } = boundaries.value
+    // 井田图按井田裁剪，代表值只按网格与工作面相交面积加权。
+    try {
+      const rows = await csv(mine.specificCapacityFile, '富水性钻孔', ['编号', 'X', 'Y', 'q'])
+      const samples = rows.map(row => {
+        const specificCapacity = parseCsvNumber(row, 'q')
+        if (!row.fields.编号 || specificCapacity < 0) throw new Error(`第${row.line}行钻孔编号缺失或 q 为负`)
+        const [eastingM, northingM] = parseCoordinates(row, 'X', 'Y')
+        return { id: row.fields.编号, eastingM, northingM, specificCapacity }
       })
+      validateUniqueValues(samples.map(p => p.id), '钻孔编号')
+      validateUniqueValues(samples.map(p => [p.eastingM, p.northingM].join(',')), '钻孔坐标')
+      predictSpecificCapacity = buildRichnessModel(samples)
+      boreholeMarkers = samples.map(sample => ({ id: sample.id, point: [sample.eastingM, sample.northingM] }))
+      richnessGrid = buildGridLayout(calculateBounds(mineBoundary))
+      const workfaceAreaByCellM2 = new Map((await buildClippedGridCells(richnessGrid, faceBoundary, signal))
+        .map(cell => [cell.index, cell.clippedAreaM2]))
+      for (const cell of await buildClippedGridCells(richnessGrid, mineBoundary, signal)) {
+        const specificCapacity = predictSpecificCapacity(cell.calculationPoint)
+        if (specificCapacity !== undefined) richnessCells.push({
+          index: cell.index, areaM2: workfaceAreaByCellM2.get(cell.index) ?? 0, value: specificCapacity,
+        })
+      }
+    } catch (error) {
+      richnessIssue = spatialIssue(error, signal)
+      richnessCells.length = 0
     }
-    richness = summarizeAndAddMap('richness', richnessCells, mineGrid)
-    basis.push(`富水性采用 ${samples.length} 孔球状克里金插值，井田每轴 150 个节点。钻孔凸包外的预测属于空间外推。`)
-  } catch (error) {
-    richness = summarizeZone('richness', [], spatialIssue(error, signal))
+
+    // 静态危险性沿用导水通道网格，在相同点重新预测富水性。
+    try {
+      if (!positive(fractureMiningRatio) || !positive(protectionFactor) || typeof spacingM !== 'number' ||
+          !Number.isFinite(spacingM) || spacingM < 0 || typeof aquifer !== 'string' || !aquifer.trim()) {
+        throw new Error('请核对工作面的裂采比、保护对象、间距和保护层系数')
+      }
+      const samples = (await csv(registeredWorkface.thicknessFile, '煤厚', ['位置横坐标Y', '煤厚/采高(m)'])).map(row => {
+        const thicknessM = parseCsvNumber(row, '煤厚/采高(m)')
+        if (thicknessM <= 0) throw new Error(`第${row.line}行煤厚必须为正`)
+        return { eastingM: parseCsvNumber(row, '位置横坐标Y'), thicknessM }
+      }).sort((a, b) => a.eastingM - b.eastingM)
+      validateUniqueValues(samples.map(p => p.eastingM), '煤厚东向坐标')
+      if (samples.length < 2) throw new Error('煤厚至少需要两个有效位置')
+      coveredEastings = [samples[0].eastingM, samples[samples.length - 1].eastingM]
+      workfaceGrid = buildGridLayout(calculateBounds(faceBoundary), 10)
+      if (workfaceGrid.columns * workfaceGrid.rows > 500_000) throw new Error('工作面网格超限，请核对边界坐标')
+      const [minEastingM, maxEastingM] = coveredEastings
+      const cells = await buildClippedGridCells(workfaceGrid, faceBoundary, signal, [
+        ([eastingM]) => eastingM - minEastingM, ([eastingM]) => maxEastingM - eastingM,
+      ])
+      for (const { index, calculationPoint, coveredAreaM2: areaM2 } of cells) {
+        if (areaM2 <= 1e-9) continue
+        const coalThicknessM = interpolateCoalThicknessM(samples, calculationPoint[0])
+        if (coalThicknessM === undefined) continue
+        const marginM = protectionMarginM(coalThicknessM, fractureMiningRatio, spacingM, protectionFactor)
+        if (marginM === undefined || !Number.isFinite(marginM)) continue
+        channelCells.push({ index, areaM2, value: marginM })
+        if (!predictSpecificCapacity || !hasValidHazardWeights) continue
+        const specificCapacity = predictSpecificCapacity(calculationPoint)
+        if (specificCapacity !== undefined) hazardCells.push({ index, areaM2,
+          value: richnessWeight * zoneGrade('richness', specificCapacity) + channelWeight * zoneGrade('channel', marginM) })
+      }
+      hazardIssue = !predictSpecificCapacity ? '缺少可用的富水性模型' : !hasValidHazardWeights ? '静态危险性权重无效' : null
+    } catch (error) {
+      channelIssue = spatialIssue(error, signal)
+      hazardIssue = '缺少可用的导水通道等级'
+      channelCells.length = 0
+      hazardCells.length = 0
+    }
   }
 
-  // 导水通道和静态危险性共用工作面网格。静态危险性在通道计算点重新预测富水性。
-  let channel: StaticIndicator
-  let hazard: StaticIndicator
-  try {
-    const { fractureMiningRatio, protectionFactor, spacingM, aquifer, richnessWeight, channelWeight } = registeredWorkface
-    if (!positive(fractureMiningRatio) || !positive(protectionFactor) || typeof spacingM !== 'number' ||
-        !Number.isFinite(spacingM) || spacingM < 0 || typeof aquifer !== 'string' || !aquifer.trim()) {
-      throw new Error('请核对工作面的裂采比、保护对象、间距和保护层系数')
-    }
-    const samples = (await csv(registeredWorkface.thicknessFile, '煤厚', ['位置横坐标Y', '煤厚/采高(m)'])).map(row => {
-      const thicknessM = parseCsvNumber(row, '煤厚/采高(m)')
-      if (thicknessM <= 0) throw new Error(`第${row.line}行煤厚必须为正`)
-      return { eastingM: parseCsvNumber(row, '位置横坐标Y'), thicknessM }
-    }).sort((a, b) => a.eastingM - b.eastingM)
-    validateUniqueValues(samples.map(p => p.eastingM), '煤厚东向坐标')
-    if (samples.length < 2) throw new Error('煤厚至少需要两个有效位置')
-    const coveredEastings: [number, number] = [samples[0].eastingM, samples[samples.length - 1].eastingM]
-    const workfaceGrid = buildGridLayout(calculateBounds(faceBoundary), 10)
-    if (workfaceGrid.columns * workfaceGrid.rows > 500_000) throw new Error('工作面网格超限，请核对边界坐标')
-    const cells = await buildClippedGridCells(workfaceGrid, faceBoundary, signal, [
-      ([eastingM]) => eastingM - coveredEastings[0], ([eastingM]) => coveredEastings[1] - eastingM,
-    ])
-    const channelCells: ZoneValue[] = [], hazardCells: ZoneValue[] = []
-    const hasValidHazardWeights = positive(richnessWeight) && positive(channelWeight) &&
-      Math.abs(richnessWeight + channelWeight - 1) < 1e-12
-    for (const { index, calculationPoint, coveredAreaM2: areaM2 } of cells) {
-      if (areaM2 <= 1e-9) continue
-      const coalThicknessM = interpolateCoalThicknessM(samples, calculationPoint[0])
-      if (coalThicknessM === undefined) continue
-      const marginM = protectionMarginM(coalThicknessM, fractureMiningRatio, spacingM, protectionFactor)
-      if (marginM === undefined || !Number.isFinite(marginM)) continue
-      channelCells.push({ index, areaM2, value: marginM })
-      if (!predictSpecificCapacity || !hasValidHazardWeights) continue
-      const specificCapacity = predictSpecificCapacity(calculationPoint)
-      if (specificCapacity !== undefined) hazardCells.push({ index, areaM2,
-        value: richnessWeight * zoneGrade('richness', specificCapacity) + channelWeight * zoneGrade('channel', marginM) })
-    }
-    channel = summarizeAndAddMap('channel', channelCells, workfaceGrid, undefined, coveredEastings)
-    hazard = summarizeAndAddMap('hazard', hazardCells, workfaceGrid,
-      !predictSpecificCapacity ? '缺少可用的富水性模型' : !hasValidHazardWeights ? '静态危险性权重无效' : undefined, coveredEastings)
-    basis.push(`保护对象为${aquifer}，参考间距 ${spacingM} m，裂采比 ${fractureMiningRatio}，保护层系数 ${protectionFactor}。10 m 网格按局部煤厚试算采高，公式仅适用于 1～10 m。`)
-    if (hasValidHazardWeights) basis.push(`静态危险性指数 = ${richnessWeight} × 同点富水性等级 + ${channelWeight} × 导水通道等级。`)
-  } catch (error) {
-    channel = summarizeZone('channel', [], spatialIssue(error, signal))
-    hazard = summarizeZone('hazard', [], '缺少可用的导水通道等级')
+  const richnessSummary = summarizeZone('richness', richnessCells, richnessIssue)
+  const channelSummary = summarizeZone('channel', channelCells, channelIssue)
+  const hazardSummary = summarizeZone('hazard', hazardCells, hazardIssue)
+
+  const richnessDescription = richnessIssue === null
+    ? `富水性采用 ${boreholeMarkers.length} 孔球状克里金插值，井田每轴 150 个节点。钻孔凸包外的预测属于空间外推。` : null
+  const channelDescription = channelIssue === null
+    ? `保护对象为${aquifer}，参考间距 ${spacingM} m，裂采比 ${fractureMiningRatio}，保护层系数 ${protectionFactor}。10 m 网格按局部煤厚试算采高，公式仅适用于 1～10 m。` : null
+  const hazardDescription = channelIssue === null && hasValidHazardWeights
+    ? `静态危险性指数 = ${richnessWeight} × 同点富水性等级 + ${channelWeight} × 导水通道等级。` : null
+  const richnessMap = drawPartition('richness', richnessCells, richnessGrid, null)
+  const channelMap = drawPartition('channel', channelCells, workfaceGrid, coveredEastings)
+  const hazardMap = drawPartition('hazard', hazardCells, workfaceGrid, coveredEastings)
+  const maps = [richnessMap, channelMap, hazardMap].filter(map => map !== null)
+  const mapData: RoofMapsDto | null = boundaries.value && maps.length ? {
+    version: 3, // 前端校验的图件格式版本。
+    mine: mine.name, // 图件标题使用的矿井名称。
+    workface, // 图件归属的工作面，页面据此核对研判结果。
+    mineBoundary: boundaries.value.mineBoundary, // 井田边界，限定富水性图的绘制范围。
+    faceBoundary: boundaries.value.faceBoundary, // 工作面边界及图中叠加轮廓。
+    samples: boreholeMarkers, // 富水性插值钻孔的编号和位置。
+    maps, // 本次可绘制的富水性、导水通道及静态危险性分区图。
+  } : null
+
+  return {
+    workfaceAreaM2, // 工作面设计边界内的总面积（m²），边界不可用时为空。
+    partitionResults: {
+      waterRichness: {
+        specificCapacity: richnessSummary.areaWeightedMean, // 有效网格的面积加权单位涌水量（L/(s·m)）。
+        grade: richnessSummary.grade, // 富水性代表等级，作为综合评估的 C1。
+        areaByGradeM2: richnessSummary.areaByGradeM2, // 工作面内各富水性分区面积，按 1～5 级排列。
+        unavailableReason: richnessSummary.unavailableReason, // 富水性数据或分区计算的缺项原因。
+      },
+      waterConductingChannel: {
+        protectionMarginM: channelSummary.areaWeightedMean, // 考虑导水裂隙带及所需保护层后的面积加权余量（m）。
+        grade: channelSummary.grade, // 导水通道代表等级，作为综合评估的 C6。
+        areaByGradeM2: channelSummary.areaByGradeM2, // 工作面内各导水通道分区面积，按 1～5 级排列。
+        unavailableReason: channelSummary.unavailableReason, // 煤厚、保护参数或计算范围等缺项原因。
+      },
+      staticHazard: {
+        hazardIndex: hazardSummary.areaWeightedMean, // 同点富水性与导水通道加权所得指数的面积加权代表值。
+        grade: hazardSummary.grade, // 静态危险性代表等级，作为综合评估的 C3。
+        areaByGradeM2: hazardSummary.areaByGradeM2, // 工作面内各静态危险性分区面积，按 1～5 级排列。
+        unavailableReason: hazardSummary.unavailableReason, // 静态危险性所需分项或权重的缺项原因。
+      },
+    },
+    descriptions: {
+      waterRichness: richnessDescription, // 插值样点、网格及空间外推说明。
+      waterConductingChannel: channelDescription, // 保护对象、试算参数及公式适用范围。
+      staticHazard: hazardDescription, // 同点分级结果和配置权重的组合依据。
+    },
+    mapData, // 供聊天与报告绘制的分区数据，没有可绘制图件时为空。
   }
-  return { areaM2, indicatorsByKind: { richness, channel, hazard }, sources, basis,
-    ...(maps.length
-      ? { mapData: { version: 3 as const, mine: mine.name, workface, mineBoundary, faceBoundary, samples: boreholeMarkers, maps } }
-      : {}) }
+}
+
+function drawPartition(kind: StaticMapKind, cells: ZoneValue[], grid: GridLayout | null, coveredEastings: [number, number] | null): RoofMapDto | null {
+  if (!grid || !cells.length) return null // 缺少网格或分区值，无法交付本图。
+  const grades = new Array<number>(grid.rows * grid.columns).fill(0)
+  for (const { index, value } of cells) grades[index] = zoneGrade(kind, value)
+  const { title, levels } = STATIC_ZONE_DEFINITIONS[kind]
+  return {
+    kind, // 分区类型，供前端选择绘制范围。
+    title: title + '分区图', // 图名，供图件切换按钮及报告使用。
+    levels, // 1～5 级图例名称，顺序与颜色索引一致。
+    grid, // 网格原点、步长和行列数，供前端定位网格。
+    grades, // 行优先排列的颜色索引，0 表示未分级。
+    coveredEastings, // 煤厚资料适用的东向坐标范围，富水性图为空。
+  }
 }
 
 // 积水区和长观孔空间关联
 
 export async function selectNearestBorehole(mine: MineConfig, spatial: AssessmentSpatialData): Promise<BoreholeSelection> {
-  if (!spatial.boundaries.value) return { reason: spatial.boundaries.reason }
-  const { faceBoundary } = spatial.boundaries.value
+  const { boundaries } = spatial
+  const faceBoundary = boundaries.value?.faceBoundary
   const holes = asRecord(mine.boreholes)
   const ids = Object.keys(holes).sort()
-  if (!ids.length) return { reason: '未登记候选长观孔' }
-  return spatial.read(async () => {
+  const skippedBoreholeIds: string[] = []
+  const nearest = faceBoundary && ids.length ? await spatial.read(async () => {
     const rows = await spatial.csv(mine.monitoringCoordinatesFile, '水文监测点坐标', ['平台点号', 'X', 'Y'])
     // 平台点号对应 Code。同距按孔号排序，富水性样点和水位数据均不参与选孔。
-    const skippedIds: string[] = []
-    let nearest: LocatedBorehole | undefined
-    for (const id of ids) {
-      const { code } = asRecord(holes[id])
+    let nearestBorehole: { boreholeId: string; distanceM: number } | null = null
+    for (const boreholeId of ids) {
+      const { code } = asRecord(holes[boreholeId])
       const matches = rows.filter(row => row.fields.平台点号 && row.fields.平台点号 === code)
       if (matches.length !== 1) {
-        skippedIds.push(id)
+        skippedBoreholeIds.push(boreholeId)
         continue
       }
       let point: XY
       try {
         point = parseCoordinates(matches[0], 'X', 'Y')
       } catch {
-        skippedIds.push(id)
+        skippedBoreholeIds.push(boreholeId)
         continue
       }
       const distanceM = pointToPolygonDistanceM(point, faceBoundary)
-      if (!nearest || distanceM < nearest.distanceM) nearest = { id, distanceM }
+      if (!Number.isFinite(distanceM)) {
+        skippedBoreholeIds.push(boreholeId)
+        continue
+      }
+      if (!nearestBorehole || distanceM < nearestBorehole.distanceM) nearestBorehole = { boreholeId, distanceM }
     }
-    if (!nearest) throw new Error('候选长观孔均缺少唯一有效的监测点坐标')
-    return skippedIds.length ? { ...nearest, skippedIds } : nearest
-  })
+    if (!nearestBorehole) throw new Error('候选长观孔均缺少唯一有效的监测点坐标')
+    // 孔号用于定位监测点，距离是孔位到目标工作面区域的最小平面距离。
+    return nearestBorehole
+  }) : null
+
+  return {
+    boreholeId: nearest?.value?.boreholeId ?? null, // 供动态阶段定位测点，未选出时为空。
+    distanceM: nearest?.value?.distanceM ?? null, // 到工作面区域的平面距离（m），区域内为 0。
+    skippedBoreholeIds, // 坐标缺失或无法确定的候选孔，供结果说明。
+    unavailableReason: boundaries.reason ?? nearest?.reason ?? (ids.length ? null : '未登记候选长观孔'), // 选孔失败原因。
+  }
 }
 
-export async function measureWaterloggedDistance(mine: MineConfig, spatial: AssessmentSpatialData): Promise<WaterloggedDistance> {
-  if (!spatial.boundaries.value) return { reason: spatial.boundaries.reason }
-  const { faceBoundary } = spatial.boundaries.value
-  return spatial.read(async () => {
+export async function measureWaterloggedDistance(mine: MineConfig, spatial: AssessmentSpatialData): Promise<WaterloggedAreaAssessment> {
+  const { boundaries } = spatial
+  const faceBoundary = boundaries.value?.faceBoundary
+  const nearest = faceBoundary ? await spatial.read(async () => {
     const rows = await spatial.csv(mine.waterloggedAreasFile, '积水区边界', ['积水区编号'])
     const distances = readWaterloggedBoundaries(rows).map(({ areaId, polygon }) => ({
-      id: areaId, distanceM: polygonDistanceM(faceBoundary, polygon),
+      areaId, distanceM: polygonDistanceM(faceBoundary, polygon),
     }))
-    return distances.reduce((nearest, area) => area.distanceM < nearest.distanceM ? area : nearest)
-  })
+    const closest = distances.reduce((previous, area) => area.distanceM < previous.distanceM ? area : previous)
+    if (!Number.isFinite(closest.distanceM)) throw new Error('无法计算有效的积水区距离')
+    // 最短距离对应的积水区编号和距离保留给外层分级。
+    return closest
+  }) : null
+  const distanceM = nearest?.value?.distanceM ?? null
+  return {
+    areaId: nearest?.value?.areaId ?? null, // 最近积水区的登记编号，供报告定位。
+    distanceM, // 两区域之间的平面最短距离（m），相交时为 0。
+    warningGrade: distanceM === null ? null : distanceWarningGrade(distanceM), // 距离预警等级，供综合评估 C5 使用。
+    unavailableReason: boundaries.reason ?? nearest?.reason ?? null, // 边界或距离计算的缺项原因。
+  }
 }
 
 // 试算分界使用未作展示舍入的值，保护层余量越小，等级越高。
-export function zoneGrade(kind: StaticMapKind, value: number) {
+export function zoneGrade(kind: StaticMapKind, value: number): number {
   if (kind === 'channel') return 1 + [15, 10, 5, 0].filter(limit => value < limit).length
   const limits = kind === 'richness' ? [0.0906, 0.1112, 0.1319, 0.1526] : [1.5, 2.5, 3.5, 4.5]
   return 1 + limits.filter(limit => value >= limit).length
 }
 
-export function summarizeZone(kind: StaticMapKind, cells: ZoneValue[], issue?: string): StaticIndicator {
+export function summarizeZone(kind: StaticMapKind, cells: ZoneValue[], issue: string | null = null): {
+  areaWeightedMean: number | null; grade: number | null; areaByGradeM2: number[] | null; unavailableReason: string | null
+} {
   const areaByGradeM2 = [0, 0, 0, 0, 0]
   let covered = 0
   let mean = 0
@@ -194,9 +260,13 @@ export function summarizeZone(kind: StaticMapKind, cells: ZoneValue[], issue?: s
     covered += area
     mean += (value - mean) * (area / covered)
   }
-  const result = { kind, ...STATIC_ZONE_DEFINITIONS[kind], areaByGradeM2 }
-  if (!covered) return { ...result, reason: issue ?? '工作面内无有效计算面积' }
-  return { ...result, value: mean, grade: zoneGrade(kind, mean) }
+  const hasValidArea = covered > 0 && Number.isFinite(covered) && Number.isFinite(mean)
+  return {
+    areaWeightedMean: hasValidArea ? mean : null, // 仅按工作面内有效面积加权的原始指标值。
+    grade: hasValidArea ? zoneGrade(kind, mean) : null, // 用代表值重新判级。
+    areaByGradeM2: hasValidArea ? areaByGradeM2 : null, // 先按网格分级，再按 1～5 级累加面积（m²）。
+    unavailableReason: hasValidArea ? null : issue ?? '工作面内无有效计算面积', // 无法形成有效分区时的具体原因。
+  }
 }
 
 export function protectionMarginM(heightM: number, fractureMiningRatio: number, spacingM: number, protectionFactor: number) {
@@ -313,10 +383,11 @@ function buildGridLayout(extent: Bounds, spacingM?: number): GridLayout {
     ? [(extent.xmax - extent.xmin) / (nodeCount - 1), (extent.ymax - extent.ymin) / (nodeCount - 1)]
     : [spacingM, spacingM]
   return {
+    // 网格西南角。默认节点模式向外平移半个网格，使最外层网格的中心落在范围边缘。
     origin: spacingM === undefined ? [extent.xmin - step[0] / 2, extent.ymin - step[1] / 2] : [extent.xmin, extent.ymin],
-    step,
-    columns: spacingM === undefined ? nodeCount : Math.ceil((extent.xmax - extent.xmin) / spacingM),
-    rows: spacingM === undefined ? nodeCount : Math.ceil((extent.ymax - extent.ymin) / spacingM),
+    step, // 东向和北向的网格宽度（m）。
+    columns: spacingM === undefined ? nodeCount : Math.ceil((extent.xmax - extent.xmin) / spacingM), // 东向网格数。
+    rows: spacingM === undefined ? nodeCount : Math.ceil((extent.ymax - extent.ymin) / spacingM), // 北向网格数。
   }
 }
 
@@ -346,6 +417,7 @@ export async function buildClippedGridCells(
     }
     await yieldTurn()
   }
+  // 每个网格保留行优先索引、边界内面积、资料覆盖面积及覆盖范围内的计算点。
   return cells
 }
 
@@ -504,9 +576,9 @@ function calculateJacobiSvd(matrix: number[][]) {
     (i, j) => vectorNorm(rotatedMatrix.map(row => row[j])) - vectorNorm(rotatedMatrix.map(row => row[i])),
   )
   return {
-    singularValues: descendingOrder.map(i => vectorNorm(rotatedMatrix.map(row => row[i]))),
-    rightSingularVectors: descendingOrder.map(i => rightSingularVectors.map(row => row[i])),
-    scaledLeftSingularVectors: descendingOrder.map(i => rotatedMatrix.map(row => row[i])),
+    singularValues: descendingOrder.map(i => vectorNorm(rotatedMatrix.map(row => row[i]))), // 由大到小排列的奇异值。
+    rightSingularVectors: descendingOrder.map(i => rightSingularVectors.map(row => row[i])), // 与奇异值同序的右奇异向量。
+    scaledLeftSingularVectors: descendingOrder.map(i => rotatedMatrix.map(row => row[i])), // 乘过对应奇异值的左奇异向量。
   }
 }
 

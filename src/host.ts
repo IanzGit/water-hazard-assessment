@@ -31,20 +31,23 @@ export function createRoofMapsStore() {
     // 浏览器未连接或调用结果未发出时，释放等待交付的数据。
     const timeout = setTimeout(() => items.delete(id), ROOF_MAP_TICKET_TTL_MS).unref()
     items.set(id, { owner: { appId, userId, sessionId }, data, timeout, expiresAt: Date.now() + ROOF_MAP_TICKET_TTL_MS })
-    return id
+    return id // 根会话聊天图件的一次性领取票据。
   }
 
   function take(owner: Owner, id: string): RoofMapsDto | undefined {
     const pendingMap = items.get(id)
     if (!pendingMap || pendingMap.expiresAt <= Date.now() || !hasSameOwner(pendingMap.owner, owner)) {
-      return undefined
+      return undefined // 票据过期、已领取或归属不符时，路由返回缺少图件。
     }
     items.delete(id)
     clearTimeout(pendingMap.timeout)
-    return pendingMap.data
+    return pendingMap.data // 已通过归属检查的独立图件，领取后即移除票据。
   }
 
-  return { publish, take }
+  return {
+    publish, // 保存聊天图件并返回短时效的领取票据。
+    take, // 校验归属后一次性领取图件。
+  }
 }
 
 export type RoofMapsStore = ReturnType<typeof createRoofMapsStore>
@@ -87,7 +90,10 @@ async function authorizeResourceRequest<Binding extends Owner>(
   await access.authorize(req, session)
   const owner = await runtime.binding(session)
   if (owner.appId !== appId || owner.sessionId !== session || !owner.userId) throw new Error('应用或会话不匹配')
-  return { url, owner }
+  return {
+    url, // 已校验路由与根会话参数的请求 URL。
+    owner, // 通过运行时绑定核实的应用、用户与根会话。
+  }
 }
 
 function sendJson(res: ServerResponse, content: unknown) {
@@ -117,7 +123,12 @@ export function createSnapshots(ttl = WORKSPACE_SNAPSHOT_TTL_MS) {
       const expirationTimer = setTimeout(() => drop(id), ttl).unref()
       entries.set(id, { owner: { appId, userId, sessionId }, data, size, expires: Date.now() + ttl, expirationTimer })
       used += size
-      return { session: sessionId, id, run, job: data.job }
+      return {
+        session: sessionId, // 快照归属的根会话。
+        id, // 页面读取快照的唯一标识。
+        run, // 执行该任务的轮次，供页面核对 DSH 事件。
+        job: data.job, // 本次执行的请求参数，供工作台匹配结果。
+      }
     },
     get(owner: Owner, id: string) {
       const item = entries.get(id)
@@ -158,24 +169,37 @@ export function workspaceHandler(
           ? await loadMineOverview(mineContext, selectedWorkfaceCode)
           : { rows: (await loadStaticDataTable(mineContext, table ?? '', selectedWorkfaceCode)).map(row => row.fields) }
         await checkTool(ASSESSMENT_TOOL_NAME)
+        // catalog 返回矿井概览，static 返回可按原始列名读取的资料行。
         return sendJson(res, content)
       }
       const match = /^(results|monitoring)\/([a-f0-9-]{36})(\/maps)?$/.exec(path)
       if (!match) throw Error()
       const item = store.get(owner, match[2])
       if (!item) throw Error()
-      if ('result' in item && match[1] === 'results') {
+      if ('assessment' in item && match[1] === 'results') {
         await checkTool(ASSESSMENT_TOOL_NAME)
-        if (item.result.monitoringSource) await checkTool(GEOLOGY_TOOL_NAME)
-        if (match[3]) return sendJson(res, { maps: item.maps ?? null })
-        return sendJson(res, { job: item.job, result: item.result, hasMaps: !!item.maps })
+        if (item.assessment.sources.monitoringSources) await checkTool(GEOLOGY_TOOL_NAME)
+        // /maps 只交付快照中的独立图件，供工作台绘制和导出。
+        if (match[3]) return sendJson(res, { maps: item.maps })
+        return sendJson(res, {
+          job: item.job, // 已授权快照对应的研判请求。
+          session: item.session, // 归属根会话，页面据此校验回执。
+          assessment: item.assessment, // 聊天与报告共用的结构化研判结果。
+          hasMaps: item.maps !== null, // 页面据此决定是否读取独立图件。
+        })
       }
       if (!('readings' in item) || match[1] !== 'monitoring' || match[3]) throw Error()
       await checkTool(MONITORING_TOOL_NAME)
       await checkTool(GEOLOGY_TOOL_NAME)
       const offset = Number(params.get('offset') ?? 0)
       if (!Number.isSafeInteger(offset) || offset < 0 || offset > item.readings.length) throw Error()
-      return sendJson(res, { ...item, total: item.readings.length, readings: item.readings.slice(offset, offset + 2000) })
+      return sendJson(res, {
+        job: item.job, // 整个快照对应的监测请求，跨页核对时使用。
+        fetchedAt: item.fetchedAt, // 原查询执行时间，所有页共用。
+        unit: item.unit, // 单点历史查询使用的单位。
+        total: item.readings.length, // 快照总条数，供页面确认分页完整。
+        readings: item.readings.slice(offset, offset + 2000), // 当前偏移处起最多 2000 条记录。
+      })
     } catch {
       res.writeHead(404, { 'cache-control': 'no-store' }).end()
     }
