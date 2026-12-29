@@ -195,7 +195,7 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
   }, [panel])
   const values = new Map(current?.readings.map((r) => [r.code, r]))
   const { selectedWorkfaceCode, registeredWorkfaceCodes, workfacesWithInvalidBoundaries, workfaceBoundaries,
-    monitoringStations, primaryMonitoringStations, coalThicknessSamples } = mineOverview
+    monitoringStations, unboundMonitoringStations, primaryMonitoringStations, coalThicknessSamples } = mineOverview
   const canAssessSelectedWorkface = registeredWorkfaceCodes.includes(selectedWorkfaceCode) &&
     !workfacesWithInvalidBoundaries.includes(selectedWorkfaceCode) && Boolean(workfaceBoundaries[selectedWorkfaceCode])
   const workfaceCodesWithBoundaries = Object.keys(workfaceBoundaries)
@@ -204,7 +204,7 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
     faces: workfaceCodesWithBoundaries.length,
     holes: mineOverview.boreholeCount,
     areas: Object.keys(mineOverview.waterloggedAreaBoundaries).length,
-    stations: monitoringStations.length,
+    stations: monitoringStations.filter(station => station.xy).length + unboundMonitoringStations.length,
   }
   const taskNotice = busy || error
   return (
@@ -264,7 +264,7 @@ export function HomePage({ mineOverview, session, select, busy, run, current, hi
           </h3>
           <button className="coal" onClick={() => open({ table: 'coal' })}>
             <strong>{selectedWorkfaceCode} · 煤厚</strong>
-            <small>{coalThicknessSamples.length} 个样点　查看明细 ›</small>
+            <small>按回采进尺 · {coalThicknessSamples.length} 个样点　查看明细 ›</small>
             <MonitoringTrend samples={coalThicknessSamples.map(({ positionM, thicknessM }) => ({ t: positionM, v: thicknessM }))} unit="m" mini />
           </button>
           {(['mine', 'faces', 'holes', 'areas', 'stations'] as const).map((t, i) => (

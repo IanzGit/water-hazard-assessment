@@ -220,14 +220,16 @@ export function measureWaterloggedDistance(spatial: AssessmentSpatialData): Wate
   let distanceM: number | null = null
   let unavailableReason = boundaryIssue ?? data?.waterloggedAreaIssue ?? null
   if (data && face && unavailableReason === null) {
-    for (const { areaId: candidateId, polygon } of data.waterloggedAreas) {
-      const candidateDistanceM = polygonDistanceM(face.boundary, polygon)
-      if (Number.isFinite(candidateDistanceM) && (distanceM === null || candidateDistanceM < distanceM)) {
-        areaId = candidateId
-        distanceM = candidateDistanceM
-      }
+    const distances = data.waterloggedAreas.map(({ areaId, polygon }) => ({
+      areaId, distanceM: polygonDistanceM(face.boundary, polygon),
+    }))
+    const closest = distances.reduce((previous, area) => area.distanceM < previous.distanceM ? area : previous)
+    if (Number.isFinite(closest.distanceM)) {
+      areaId = closest.areaId
+      distanceM = closest.distanceM
+    } else {
+      unavailableReason = '无法计算有效的积水区距离'
     }
-    if (distanceM === null) unavailableReason = '无法计算有效的积水区距离'
   }
   const warningGrade = distanceM === null ? null : distanceWarningGrade(distanceM)
   const description = distanceM === null || warningGrade === null ? null

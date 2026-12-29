@@ -2,7 +2,7 @@ import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 import { build } from 'esbuild'
 import { createRoofMapsStore, roofMapsHandler } from '../../src/host.ts'
-import { ROOF_MAPS_ROUTE, STATIC_CSV_SOURCE_DIR } from '../../src/contracts.ts'
+import { ROOF_MAPS_ROUTE, STATIC_DATA_SOURCE_DIR } from '../../src/contracts.ts'
 import { loadMineDataContext, loadAssessmentSpatialData } from '../../src/services/roof-water-warning/mine-data.ts'
 import { analyzeStaticWaterHazard } from '../../src/services/roof-water-warning/static-assessment.ts'
 
@@ -14,7 +14,7 @@ const handler = roofMapsHandler({
 }, { async binding() { return owner } }, owner.appId, store)
 const signal = new AbortController().signal
 const mineContext = await loadMineDataContext({
-  appId: 'local', pluginRoot: process.cwd(), mineCatalogFile: resolve('mines.yaml'), staticDataDir: resolve(STATIC_CSV_SOURCE_DIR),
+  appId: 'local', pluginRoot: process.cwd(), mineCatalogFile: resolve('mines.yaml'), staticDataDir: resolve(STATIC_DATA_SOURCE_DIR),
 }, signal)
 const spatial = await loadAssessmentSpatialData(mineContext, 'I040206')
 const result = await analyzeStaticWaterHazard(mineContext.mine, 'I040206', spatial, signal)

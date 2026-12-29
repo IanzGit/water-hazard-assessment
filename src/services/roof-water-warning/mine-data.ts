@@ -255,7 +255,9 @@ export async function loadStaticDataTable(context: MineDataContext, tableName: s
     case 'mine':
       rows = list(document.矿井边界顶点列表).map((point, index) => ({ 顶点序号: index + 1, 坐标: point }))
       break
-    case 'faces': rows = faces; break
+    case 'faces':
+      rows = faces.map(({ 工作面编号, 顶点坐标列表 }) => ({ 工作面编号, 顶点坐标列表 }))
+      break
     case 'holes': rows = list(document.钻孔涌水量列表); break
     case 'areas': rows = list(document.积水区列表); break
     case 'stations': rows = list(document.水文监测点列表); break
@@ -280,7 +282,13 @@ export async function loadMineOverview(context: MineDataContext, workfaceCode: s
   if (spatial) warnings.push(...spatial.warnings)
   const workfaceBoundaries: Record<string, XY[]> = Object.create(null)
   const workfacesWithInvalidBoundaries = new Set(registeredWorkfaceCodes)
+  const seenWorkfaces = new Set<string>()
   for (const face of spatial?.workfaces ?? []) {
+    if (seenWorkfaces.has(face.code)) {
+      workfacesWithInvalidBoundaries.add(face.code)
+      continue
+    }
+    seenWorkfaces.add(face.code)
     if (face.boundary.length >= 2) workfaceBoundaries[face.code] = face.boundary
     if (face.boundaryIssue) workfacesWithInvalidBoundaries.add(face.code)
     else workfacesWithInvalidBoundaries.delete(face.code)

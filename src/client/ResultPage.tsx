@@ -172,7 +172,7 @@ export function ResultPage({
   const figures = maps?.maps.map((map) => <RoofMapCanvas key={map.kind} data={maps} map={map} />) ?? []
   const note = (
     <small>
-      {!figures.length ? '分区图件不可用。' : '富水性图覆盖井田，其余图件限于目标工作面。灰色表示未参与分级。'}
+      {!figures.length ? '分区图件不可用。' : '富水性图按井田分区，另两图在巷道底图上仅对目标工作面有效区域分级。灰色表示未参与分级。'}
     </small>
   )
   return (

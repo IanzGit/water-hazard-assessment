@@ -15,7 +15,7 @@ import {
   formatPlatformCalendarTime as stamp,
   resolveAssessmentTime,
 } from '../../src/services/roof-water-warning/dynamic-assessment.ts'
-import { GEOLOGY_TOOL_NAME, WARNING_NAMES, WORKSPACE_ROUTE } from '../../src/contracts.ts'
+import { GEOLOGY_TOOL_NAME, ROOF_MAPS_VERSION, WARNING_NAMES, WORKSPACE_ROUTE } from '../../src/contracts.ts'
 
 const root = resolve(import.meta.dirname, '../..')
 const require = createRequire(
@@ -170,6 +170,26 @@ try {
   await page.addInitScript(() => {
     // 固定打印视图留待核对。PDF 由同一份离线 HTML 的 Chromium 打印生成。
     window.print = () => { document.documentElement.dataset.testPrintInvoked = 'true' }
+    const paths = new WeakMap()
+    window.mapPaints = new WeakMap()
+    for (const method of ['beginPath', 'moveTo', 'lineTo', 'closePath', 'stroke']) {
+      const original = CanvasRenderingContext2D.prototype[method]
+      CanvasRenderingContext2D.prototype[method] = function (...args) {
+        if (method === 'beginPath') paths.set(this, { starts: [], lines: 0, closes: 0 })
+        const path = paths.get(this)
+        if (path && method === 'moveTo') path.starts.push(args)
+        if (path && method === 'lineTo') path.lines++
+        if (path && method === 'closePath') path.closes++
+        if (method === 'stroke' && !args.length && path?.starts.length > 1) {
+          window.mapPaints.set(this.canvas, { roadways: path, mineOutline: false })
+        }
+        if (method === 'stroke' && args.length && this.strokeStyle === '#344353') {
+          const paint = window.mapPaints.get(this.canvas)
+          if (paint) paint.mineOutline = true
+        }
+        return original.apply(this, args)
+      }
+    }
   })
   const errors = []
   const monitoringOffsets = []
@@ -199,6 +219,8 @@ try {
       const snapshot = snapshots.get(owner, value.receipt.id)
       assert.deepEqual(Object.keys(snapshot).sort(), ['assessment', 'job', 'maps', 'session'])
       assert.deepEqual(snapshot.assessment, value.assessment)
+      assert.equal(snapshot.maps.version, ROOF_MAPS_VERSION)
+      assert.equal(snapshot.maps.roadwayPolylines.length, 540)
     } else {
       assert.ok(value.source.requests.length)
       assert.equal('readings' in value, false)
@@ -221,15 +243,19 @@ try {
   await page.goto(origin)
   await page.locator('.sensor').first().waitFor()
   assert.equal(await page.locator('.sensor').count(), 4)
-  assert.equal(await page.locator('[data-point]').count(), 11)
-  await page.getByLabel('选择工作面').selectOption('I040201')
-  await page.getByText('边界未通过校验', { exact: false }).waitFor()
+  assert.equal(await page.locator('[data-point]').count(), 55)
+  assert.equal(await page.locator('[data-face]').count(), 6)
+  const homeRoads = page.locator('[data-map-layer="roadways"] polyline')
+  assert.equal(await homeRoads.count(), 540)
+  assert.equal(await homeRoads.evaluateAll(lines => lines.reduce((count, line) => count + line.points.length, 0)), 3946)
+  await page.getByLabel('选择工作面').selectOption('I040205')
+  await page.getByText('暂未登记研判参数', { exact: false }).waitFor()
   assert.ok(await page.getByRole('button', { name: '开始研判' }).isDisabled())
   await page.getByLabel('选择工作面').selectOption('I040206')
   await page.getByText('保护对象', { exact: false }).waitFor()
   await page.locator('.coal svg').waitFor()
   await page.locator('.coal').click()
-  await page.locator('dialog').getByRole('columnheader', { name: '回采进尺(m)' }).waitFor()
+  await page.locator('dialog').getByRole('columnheader', { name: '回采进尺' }).waitFor()
   await click('关闭')
   await click('刷新')
   await page.getByText('查询于', { exact: false }).waitFor()
@@ -256,14 +282,18 @@ try {
     assert.deepEqual(monitoringOffsets.slice(previousPages), label === '自定义' ? ['0', '2000'] : ['0'])
   }
   await click('关闭')
-  await page.locator('[data-point]').filter({ hasText: 'J3' }).click()
+  const requestCountBeforeStaticMarker = monitoringRequestCount
+  await page.locator('[data-point="36389130.97,4201181.609"]').click()
   await page.locator('dialog[open]').waitFor()
-  await page.locator('dialog').getByText('03采区明渠流量水流量', { exact: false }).waitFor()
-  assert.equal(await page.locator('dialog .item').count(), 3)
+  const unboundMarker = page.locator('dialog').getByRole('button', { name: /Z7.*仅图纸测点/ })
+  if (await unboundMarker.count()) await unboundMarker.click()
+  await page.locator('dialog').getByText('该测点仅有图纸坐标，未绑定平台点号。').waitFor()
+  assert.equal(await page.locator('dialog').getByRole('button', { name: '查询历史' }).count(), 0)
+  assert.equal(monitoringRequestCount, requestCountBeforeStaticMarker)
   await click('关闭')
   await page.getByText('工作面边界', { exact: true }).click()
   await page.locator('dialog table').waitFor()
-  await click('下一页')
+  assert.equal(await page.locator('dialog table tbody tr').count(), 6)
   await click('关闭')
   await click('开始研判')
   await page.locator('.overview').waitFor()
@@ -371,10 +401,22 @@ try {
   }
   await page.getByText('动态研判分析', { exact: true }).click()
   await checkDynamicPresentation(page.locator('.resultPage'))
+  const overviewPaints = new Map()
   for (const [kind, name] of [['richness', '富水性'], ['channel', '导水通道'], ['hazard', '静态危险性']]) {
     await click(name + '分区图')
-    await page.locator(`canvas[data-roof-map="${kind}"]`).waitFor()
+    const selector = `canvas[data-roof-map="${kind}"]`
+    const canvas = page.locator(selector)
+    await canvas.waitFor()
+    await page.waitForFunction(target => window.mapPaints.has(document.querySelector(target)), selector)
+    const paint = await canvas.evaluate(element => window.mapPaints.get(element))
+    assert.equal(paint.roadways.starts.length, 540)
+    assert.equal(paint.roadways.lines, 3946 - 540)
+    assert.equal(paint.roadways.closes, 0)
+    assert.equal(paint.mineOutline, kind === 'richness')
+    overviewPaints.set(kind, paint)
+    await shot(kind)
   }
+  assert.deepEqual(overviewPaints.get('channel'), overviewPaints.get('hazard'))
   await shot('overview')
   await click('分析报告')
   await page.locator('article canvas').first().waitFor()

@@ -8,14 +8,14 @@ import { roofWaterWarningTool as tool } from '../src/tools/analyze-roof-water-wa
 import { createRoofMapsStore } from '../src/host.ts'
 import { visibleViews } from '../src/client.ts'
 import { DAY_MS, formatPlatformCalendarTime, resolveAssessmentTime } from '../src/services/roof-water-warning/dynamic-assessment.ts'
-import { getCurrentTime, STATIC_CSV_SOURCE_DIR } from '../src/contracts.ts'
+import { getCurrentTime, STATIC_DATA_SOURCE_DIR } from '../src/contracts.ts'
 import type { RoofWarningArgs, RoofWarningToolResult } from '../src/contracts.ts'
 
 const workface = 'I040206'
 const source = 'mcp__control-platform__geology'
 const owner = { appId: 'demo', sessionId: 'root', userId: 'u1', tools: [source,tool.capability.name] }
 const config = {
-  appId: owner.appId, pluginRoot: process.cwd(), staticDataDir: resolve(STATIC_CSV_SOURCE_DIR), mineCatalogFile: resolve('mines.yaml'),
+  appId: owner.appId, pluginRoot: process.cwd(), staticDataDir: resolve(STATIC_DATA_SOURCE_DIR), mineCatalogFile: resolve('mines.yaml'),
 }
 const args = { workface, assessment_time: '2025-06-15 14:35:00' }
 const point = { UnitId: 10001, SubSysId: 1025, PointId: 18415640, Code: '64018101860205MN050226000004WaterLevel',
@@ -109,7 +109,7 @@ test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，�
   assert.doesNotMatch(result.answer,/评分项|CSV|分析阶段状态|artifact|18415640|下载/)
   assert.deepEqual(tool.render({},result),[{ type:'text',text:result.answer }])
   assert.deepEqual(f.saved[0].value, result)
-  assert.equal(result.assessment.sources.spatialFiles.length, 6)
+  assert.equal(result.assessment.sources.spatialFiles.length, 1)
   assert.ok(result.assessment.sources.spatialFiles.every(file => /^[a-f0-9]{64}$/.test(file.sha256)))
   assert.deepEqual(f.saved[0].meta,{ coalWaterHazard: { session:'root', roofMaps:result.roofMaps } })
 })
@@ -123,8 +123,8 @@ test('仅静态不接入平台，图件按应用、用户、会话校验，领�
   assert.equal(result.assessment.comprehensiveAssessment,null)
   assert.equal(f.calls.length,0)
   assert.equal(result.assessment.sources.hasMonitoringRequests, false)
-  assert.match(result.answer,/\| 富水性 · 单位涌水量 \| 0\.159383 L\/\(s·m\) \| 5 级/)
-  assert.match(result.answer,/\| 导水通道 · 保护层余量 \| -111\.1082 m \| 5 级/)
+  assert.match(result.answer,/\| 富水性 · 单位涌水量 \| 0\.159108 L\/\(s·m\) \| 5 级/)
+  assert.match(result.answer,/\| 导水通道 · 保护层余量 \| -112\.3856 m \| 5 级/)
   assert.match(result.answer,/\| 静态危险性指数 \| 5 \| 5 级/)
   assert.doesNotMatch(result.answer,/工作面总?面积|分区面积|占工作面比例|m²/)
   assert.doesNotMatch(result.answer,/工作面综合预警|综合预警依据/)
@@ -159,7 +159,7 @@ test('图件发布失败保留文字，60 秒后不能再领图', async t => {
   assert.equal(result.assessment.staticAssessment?.partitionResults.waterRichness.grade,5)
 })
 
-test('仅动态只用选孔所需空间资料，Z6 成果保留，同一任务调用只保存一次', async t => {
+test('仅动态从统一空间资料选孔，Z6 成果保留，同一任务调用只保存一次', async t => {
   const f = fixture()
   const input = { ...args, scope:'dynamic' } as const
   const settings = await configured(t)
@@ -167,9 +167,7 @@ test('仅动态只用选孔所需空间资料，Z6 成果保留，同一任务�
   assert.equal(result.assessment.staticAssessment,null)
   assert.equal(result.assessment.comprehensiveAssessment,null)
   assert.equal(result.assessment.dynamicAssessment?.boreholeWaterLevel.waterLevelDropM,0.5)
-  assert.equal(result.assessment.sources.spatialFiles?.length,3)
-  assert.ok(result.assessment.sources.spatialFiles?.some(i => i.file.includes('水文监测点坐标')))
-  assert.ok(result.assessment.sources.spatialFiles?.every(i => !i.file.includes('煤厚') && !i.file.includes('单位涌水量')))
+  assert.deepEqual(result.assessment.sources.spatialFiles.map(file => file.file), ['红柳煤矿水害研判基础空间数据.json'])
   assert.equal(result.assessment.assessmentStatus,'部分完成')
   assert.ok(!result.assessment.sources.monitoringSources?.requests.some(request => request.path === '/Monitor/MPoint/GetPointInfo'))
   assert.ok(result.assessment.sources.monitoringSources?.requests.every(r => r.complete))
@@ -348,15 +346,15 @@ test('动态交付六个数值，基线不足仅影响水位等级，缺一个�
 
 test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急条件', async t => {
   const settings = await configured(t,yaml => yaml
-    .replace('waterloggedAreasFile: 积水区.csv','waterloggedAreasFile: pools.csv')
     .replace('richnessWeight: 0.4','richnessWeight: 0.9').replace('channelWeight: 0.6','channelWeight: 0.1'))
   const files = resolve(settings.mineCatalogFile,'../data')
   await cp(config.staticDataDir,files,{ recursive:true })
-  const capacity = resolve(files,'疏放水前单位涌水量.csv')
-  const [header,...rows] = (await readFile(capacity,'utf8')).trim().split(/\r?\n/)
-  await writeFile(capacity,[header,...rows.map((line,i) => line.replace(/,[^,]+$/,',' + (0.060 + 0.001*i)))].join('\n'))
-  const boundary = (await readFile(resolve(files,'红柳煤矿_工作面边界坐标.csv'),'utf8')).split(/\r?\n/).filter(l => l.startsWith('I040206,'))
-  await writeFile(resolve(files,'pools.csv'),'积水区编号,顶点序号,X,Y\n' + boundary.map(l => l.replace('I040206','模拟积水区')).join('\n'))
+  const file = resolve(files, '红柳煤矿水害研判基础空间数据.json')
+  const spatial = JSON.parse(await readFile(file, 'utf8'))
+  spatial.钻孔涌水量列表.forEach((sample: { 单位涌水量q: number }, index: number) => { sample.单位涌水量q = 0.060 + 0.001 * index })
+  const target = spatial.工作面列表.find((row: { 工作面编号: string }) => row.工作面编号 === workface)
+  spatial.积水区列表 = [{ 积水区编号: '模拟积水区', 顶点坐标列表: target.顶点坐标列表 }]
+  await writeFile(file, JSON.stringify(spatial))
   const f = fixture()
   const api = f.ctx.coalApplication.services.forPlugin()
   f.ctx.coalApplication.services.forPlugin = () => api

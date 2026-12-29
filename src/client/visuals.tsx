@@ -300,10 +300,8 @@ export function renderStaticAssessmentMap(canvas: HTMLCanvasElement, width: numb
   const mine = overview ? ringPath(data.mineBoundary, project) : null
   const face = ringPath(data.faceBoundary, project)
   const scope = mine ?? face
-  if (mine) {
-    ctx.fillStyle = neutral
-    ctx.fill(mine)
-  }
+  ctx.fillStyle = neutral
+  ctx.fill(scope)
   ctx.save()
   ctx.clip(scope)
   if (map.coveredEastings) {
@@ -350,8 +348,10 @@ export function renderStaticAssessmentMap(canvas: HTMLCanvasElement, width: numb
   ctx.strokeStyle = '#8f1221'
   ctx.stroke(face)
   // 标注放在裁剪区域外绘制，避免井田边缘的孔号被切断。
-  const [x, y] = project(data.faceBoundary[0])
-  const labelX = Math.max(5, Math.min(width - ctx.measureText(data.workface).width - 5, x + 4))
+  const faceTop = data.faceBoundary.reduce((northmost, point) => point[1] > northmost[1] ? point : northmost)
+  const [x, y] = project(faceTop)
+  const labelWidth = ctx.measureText(data.workface).width
+  const labelX = Math.max(5, Math.min(width - labelWidth - 5, x - labelWidth / 2))
   const labelY = overview ? 16 : Math.max(16, Math.min(height - 6, y - 8))
   if (mine) {
     ctx.font = '11px sans-serif'
