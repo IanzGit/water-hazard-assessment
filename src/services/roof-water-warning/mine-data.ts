@@ -5,7 +5,7 @@ import { parseDocument } from 'yaml'
 import { z } from 'zod'
 import {
   MINE_ID_PATTERN, WORKFACE_CODE_PATTERN, DEPLOYED_MINE_CONFIG_FILE, DEPLOYED_STATIC_DATA_DIR,
-  type XY, type SpatialFileSource, type MineOverview, type StaticDataRow, type MonitoringStation, type SpatialMonitoringStation,
+  type XY, type SpatialFileSource, type MineOverview, type StaticDataRow, type MonitoringMetric, type MonitoringStation, type SpatialMonitoringStation,
 } from '../../contracts.ts'
 
 const REQUIRED_TEXT = z.string().trim().min(1)
@@ -299,32 +299,34 @@ export async function loadMineOverview(context: MineDataContext, workfaceCode: s
     if (code !== null) monitoringStations.push({ code, name, kind, xy })
     else if (xy) unboundMonitoringStations.push({ code, name, kind, xy })
   }
-  const primaryMonitoringStations = [
-    ['降雨', mine.rainfall], ['矿井涌水', mine.inflow], ['当日排水', mine.drainage],
-    ...Object.entries(asRecord(mine.boreholes)).map(([id, binding]) => [id + ' 水位', binding]),
-  ].flatMap(([name, binding]) => {
+  const configuredStations: (readonly [MonitoringMetric, unknown])[] = [
+    ['rainfall', mine.rainfall], ['inflow', mine.inflow], ['drainage', mine.drainage],
+    ...Object.values(asRecord(mine.boreholes)).map(binding => ['borehole', binding] as const),
+  ]
+  const primaryMonitoringStations = configuredStations.flatMap(([metric, binding]) => {
     const { code } = asRecord(binding)
     return typeof code === 'string' && monitoringStations.some(station => station.code === code)
-      ? [{ name: String(name), code }] : []
+      ? [{ metric, code }] : []
   })
   const boreholeMarkers = (spatial?.specificCapacityPoints ?? []).flatMap(({ id, xy }) => xy ? [{ name: id, xy }] : [])
   const thicknessSamples = spatial?.workfaces.find(face => face.code === selectedWorkfaceCode)?.thicknessSamples ?? []
   const coalThicknessSamples = thicknessSamples.flatMap(({ advanceM, thicknessM }) =>
     advanceM === null ? [] : [{ positionM: advanceM, thicknessM }]).sort((a, b) => a.positionM - b.positionM)
 
+  const { fractureMiningRatio, protectionFactor } = mine.workfaces[selectedWorkfaceCode] ?? {}
   return {
     mineName: mine.name,
     selectedWorkfaceCode,
     registeredWorkfaceCodes,
     workfacesWithInvalidBoundaries: [...workfacesWithInvalidBoundaries],
-    aquifer: String(mine.workfaces[selectedWorkfaceCode]?.aquifer ?? ''),
+    fractureMiningRatio: typeof fractureMiningRatio === 'number' && Number.isFinite(fractureMiningRatio) ? fractureMiningRatio : null,
+    protectionFactor: typeof protectionFactor === 'number' && Number.isFinite(protectionFactor) ? protectionFactor : null,
     warnings,
     mineBoundary: spatial?.mineBoundary ?? [],
     roadwayPolylines: spatial?.roadwayPolylines ?? [],
     workfaceBoundaries,
     waterloggedAreaBoundaries: Object.fromEntries((spatial?.waterloggedAreas ?? []).map(({ areaId, polygon }) => [areaId, polygon])),
     boreholeMarkers,
-    boreholeCount: spatial?.specificCapacityPoints.length ?? 0,
     monitoringStations,
     unboundMonitoringStations,
     primaryMonitoringStations,

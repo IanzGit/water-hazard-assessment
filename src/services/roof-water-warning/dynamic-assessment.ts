@@ -1,6 +1,6 @@
 import type { Execution } from '../../../../../shared/plugin-contract.ts'
 import { authorizeTool } from '../../../../../shared/runtime/authorization.ts'
-import { GEOLOGY_TOOL_NAME, WARNING_NAMES, getCurrentTime } from '../../contracts.ts'
+import { GEOLOGY_TOOL_NAME, WARNING_NAMES, getCurrentTime, RAINFALL_THRESHOLDS, INFLOW_THRESHOLDS, DRAINAGE_THRESHOLDS, WATER_LEVEL_THRESHOLDS } from '../../contracts.ts'
 import type {
   MonitoringMetric, BoreholeSelection, DynamicAssessmentResult, MonitoringSource,
   MonitoringQuery, MonitoringSnapshot,
@@ -292,7 +292,9 @@ export async function queryMonitoring(
         else {
           try {
             sample = parsePlatformMonitoringReading(rows[0], 'realtime')
-            status = sample.isValid ? '有效' : '无效'
+            const platformStatus = [rows[0].ValueStatusName, rows[0].DevStatusName, rows[0].StatusTxt]
+            status = platformStatus.some(text => typeof text === 'string' && /过期|陈旧|数据超时/.test(text)) ? '数据已过期'
+              : sample.isValid ? '有效' : '无效'
           } catch (error) {
             signal.throwIfAborted()
             status = formatMonitoringError(error)
@@ -518,7 +520,7 @@ async function assessRainfall(
       }
     }
     const rainfallCondition = cumulativeRainfallMm === null ? null :
-      cumulativeRainfallMm < 50 ? 0 : hours === 12 ? 1 : hours === 6 ? 2 : cumulativeRainfallMm >= 100 ? 4 : 3
+      RAINFALL_THRESHOLDS[hours].findLast(([limit]) => cumulativeRainfallMm >= limit)?.[1] ?? 0
     let description: string | null = null
     if (cumulativeRainfallMm !== null && rainfallCondition !== null) {
       const interval = formatMonitoringInterval(windowStartMs, assessmentTimeMs)
@@ -613,7 +615,7 @@ async function assessInflow(
   const increase = observationVolumeM3 !== null && baselineDailyVolumeM3 !== null && baselineDailyVolumeM3 > 0
     ? Number(((observationVolumeM3 - baselineDailyVolumeM3) / baselineDailyVolumeM3 * 100).toPrecision(14)) : null
   const increasePercent = increase !== null && Number.isFinite(increase) ? increase : null
-  const warningGrade = increasePercent === null ? null : [30, 50, 80, 100].filter(limit => increasePercent >= limit).length
+  const warningGrade = increasePercent === null ? null : INFLOW_THRESHOLDS.filter(limit => increasePercent >= limit).length
 
   const unavailableReason = historyIssue ?? (increasePercent === null ? [
     describeInflowGap('观测期', observationPeriod),
@@ -663,7 +665,7 @@ async function assessDrainage(
   }
   const dailyDrainageM3 = latestReading?.value ?? null
   const observedAt = latestReading?.time ?? null
-  const warningGrade = dailyDrainageM3 === null ? null : [22584, 47186, 71788, 96390].filter(limit => dailyDrainageM3 >= limit).length
+  const warningGrade = dailyDrainageM3 === null ? null : DRAINAGE_THRESHOLDS.filter(limit => dailyDrainageM3 >= limit).length
   const description = warningGrade === null ? null
     : `根据矿井排水量监测数据，截至北京时间${observedAt}，当日累计排水量为 ${dailyDrainageM3} m³。` +
       (warningGrade === 0 ? '当前累计排水量未达到排水量预警阈值。'
@@ -695,8 +697,7 @@ async function earlierReading(history: History, end: number, signal: AbortSignal
 }
 
 export function waterLevelGrade(drop: number, deviation: number, range: number): number {
-  const rules = [[0.7, 0.1], [0.9, 0.2], [1.5, 0.3], [2, 0.5]]
-  return rules.filter(([multiple, minimum]) => deviation > Number((multiple * range).toPrecision(15)) && drop >= minimum).length
+  return WATER_LEVEL_THRESHOLDS.filter(([multiple, minimum]) => deviation > Number((multiple * range).toPrecision(15)) && drop >= minimum).length
 }
 
 async function assessBorehole(

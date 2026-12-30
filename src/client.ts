@@ -2,7 +2,8 @@ import { createElement as h, useEffect, useState, useSyncExternalStore } from 'r
 import { businessResultMeta } from '@dsh-industry/analysis-runtime/contracts/task-result-event'
 import { ROOF_MAPS_ROUTE, ROOF_MAPS_VERSION, type RoofMapsDto, type RoofMapsView } from './contracts.ts'
 
-import { Icon, RoofMapCanvas } from './client/visuals.tsx'
+import { WaterIcon, RoofMapCanvas } from './client/visuals.tsx'
+import { styles } from './client/styles.ts'
 import { WaterHazardWorkspace } from './client/workspace.tsx'
 
 export type DeliveredView = { seq: number; value: RoofMapsView }
@@ -39,7 +40,8 @@ export function RoofMaps({ session, roofMaps }: RoofMapsView) {
 
   if (!maps) return null
   const title = `${maps.workface} 顶板水害静态分区试算`
-  return h('section', { 'aria-label': title, style: { marginTop: 12, overflowWrap: 'anywhere' } },
+  return h('section', { className: 'wh chatMaps', 'aria-label': title, style: { marginTop: 12, overflowWrap: 'anywhere' } },
+    h('style', null, styles),
     h('h4', null, title),
     h(RoofMapGrid, { data: maps }),
   )
@@ -78,7 +80,7 @@ function ChatRoofMaps(props: any) {
 export function apply(ctx: any) {
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist', id: WORKSPACE_PANEL_ID, label: '水害研判', order: 36,
-  }, (props: { size?: number }) => h(Icon, { name: 'water', size: props?.size ?? 18 })))
+  }, (props: { size?: number }) => h(WaterIcon, { size: props?.size ?? 18 })))
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: WORKSPACE_PANEL_ID },
     () => h(WaterHazardWorkspace, { sessions: ctx.sessions }),
   ))

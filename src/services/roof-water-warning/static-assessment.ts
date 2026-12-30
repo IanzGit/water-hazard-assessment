@@ -1,11 +1,13 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises'
-import { STATIC_ZONE_DEFINITIONS, WARNING_NAMES, ROOF_MAPS_VERSION, type XY, type Bounds, type GridLayout, type StaticMapKind,
+import { STATIC_ZONE_DEFINITIONS, PROTECTION_FORMULA, zoneGrade, hazardIndexForGrades, WARNING_NAMES, ROOF_MAPS_VERSION, type XY, type Bounds, type GridLayout, type StaticMapKind,
   type RoofMapDto, type RoofMapsDto, type StaticAssessmentResult, type BoreholeSelection,
   type WaterloggedAreaAssessment } from '../../contracts.ts'
 import { asRecord, validateUniqueValues,
   calculatePolygonAreaM2, cross, isInsidePolygon, segmentsIntersect, isPointInPolygonOrOnBoundary,
   spatialIssue, type MineConfig, type AssessmentSpatialData } from './mine-data.ts'
 import { distanceWarningGrade } from './comprehensive-assessment.ts'
+
+export { zoneGrade } from '../../contracts.ts'
 
 type SpecificCapacityPoint = { eastingM: number; northingM: number; specificCapacity: number }
 type ThicknessSample = { eastingM: number; thicknessM: number }
@@ -89,7 +91,7 @@ export async function analyzeStaticWaterHazard(
         if (!predictSpecificCapacity || !hasValidHazardWeights) continue
         const specificCapacity = predictSpecificCapacity(calculationPoint)
         if (specificCapacity !== undefined) hazardCells.push({ index, areaM2,
-          value: richnessWeight * zoneGrade('richness', specificCapacity) + channelWeight * zoneGrade('channel', marginM) })
+          value: hazardIndexForGrades(zoneGrade('richness', specificCapacity), zoneGrade('channel', marginM), richnessWeight, channelWeight) })
       }
       hazardIssue = !predictSpecificCapacity ? '缺少可用的富水性模型' : !hasValidHazardWeights ? '静态危险性权重无效' : null
     } catch (error) {
@@ -137,6 +139,12 @@ export async function analyzeStaticWaterHazard(
   } : null
 
   return {
+    ruleParameters: {
+      fractureMiningRatio: positive(fractureMiningRatio) ? fractureMiningRatio : null,
+      protectionFactor: positive(protectionFactor) ? protectionFactor : null,
+      spacingM: typeof spacingM === 'number' && Number.isFinite(spacingM) && spacingM >= 0 ? spacingM : null,
+      hazardWeights: hasValidHazardWeights ? { richness: richnessWeight, channel: channelWeight } : null,
+    },
     partitionResults: {
       waterRichness: {
         specificCapacity: richnessSummary.areaWeightedMean, // 有效网格的面积加权单位涌水量（L/(s·m)）。
@@ -246,13 +254,6 @@ export function measureWaterloggedDistance(spatial: AssessmentSpatialData): Wate
   }
 }
 
-// 试算分界使用未作展示舍入的值，保护层余量越小，等级越高。
-export function zoneGrade(kind: StaticMapKind, value: number): number {
-  if (kind === 'channel') return 1 + [15, 10, 5, 0].filter(limit => value < limit).length
-  const limits = kind === 'richness' ? [0.0906, 0.1112, 0.1319, 0.1526] : [1.5, 2.5, 3.5, 4.5]
-  return 1 + limits.filter(limit => value >= limit).length
-}
-
 export function summarizeZone(kind: StaticMapKind, cells: ZoneValue[], issue: string | null = null): {
   areaWeightedMean: number | null; grade: number | null; unavailableReason: string | null
 } {
@@ -272,8 +273,9 @@ export function summarizeZone(kind: StaticMapKind, cells: ZoneValue[], issue: st
 }
 
 export function protectionMarginM(heightM: number, fractureMiningRatio: number, spacingM: number, protectionFactor: number) {
-  if (heightM < 1 || heightM > 10) return undefined
-  const empiricalHeightM = 20 * (heightM < 3 ? Math.sqrt(heightM) : heightM) + 10
+  const { minHeight, maxHeight, splitHeight, multiplier, offset } = PROTECTION_FORMULA
+  if (heightM < minHeight || heightM > maxHeight) return undefined
+  const empiricalHeightM = multiplier * (heightM < splitHeight ? Math.sqrt(heightM) : heightM) + offset
   const fractureHeightM = Math.max(empiricalHeightM, fractureMiningRatio * heightM)
   return spacingM - fractureHeightM - protectionFactor * heightM
 }

@@ -1,38 +1,13 @@
-import React, { createElement as h, useEffect, useRef, useState } from 'react'
-import type { MineOverview, MonitoringStation, SpatialMonitoringStation, XY, RoofMapsDto, RoofMapDto } from '../contracts.ts'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import type { MineOverview, MonitoringStation, SpatialMonitoringStation, XY, RoofMapsDto, RoofMapDto, HistoryMonitoringSnapshot } from '../contracts.ts'
 
-const paths = {
-  water: 'M12 2C10 6 4 11 4 15a8 8 0 0016 0C20 11 14 6 12 2ZM8 15a4 4 0 004 4',
-  map: 'M3 5l6-3 6 3 6-3v17l-6 3-6-3-6 3ZM9 2v17M15 5v17',
-  layers: 'M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5',
-  pulse: 'M2 12h5l3-9 4 18 3-9h5',
-  refresh: 'M3 12a9 9 0 0116-6l2 3m0-6v6h-6M21 12a9 9 0 01-16 6l-2-3m0 6v-6h6',
-  target: 'M3 12a9 9 0 1018 0 9 9 0 10-18 0M12 1v5m0 12v5M1 12h5m12 0h5M10 12h4m-2-2v4',
-  next: 'M9 5l7 7-7 7',
-  back: 'M20 12H4m7-7-7 7 7 7',
-  arrow: 'M4 12h16m-7-7 7 7-7 7',
-  download: 'M12 3v12m-5-5 5 5 5-5M3 14v6h18v-6',
-  rain: 'M5 14a4 4 0 010-8 6 6 0 0111 1 4 4 0 013 7M9 13l-2 6m7-6-3 8m7-5-1 4',
-  waves: 'M2 6q3-3 6 0t6 0t7 0M2 12q3-3 6 0t6 0t7 0M2 18q3-3 6 0t6 0t7 0',
-  gauge: 'M3 4v17h18M8 4v5m5-5v9m5-9v4M6 16l5-3 4 2 6-4',
+export function WaterIcon({ size = 18 }: { size?: number }) {
+  return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none"
+    stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 2C10 6 4 11 4 15a8 8 0 0016 0C20 11 14 6 12 2ZM8 15a4 4 0 004 4" />
+  </svg>
 }
-export function Icon({ name, size = 17 }: { name: keyof typeof paths; size?: number }) {
-  return (
-    <svg
-      aria-hidden="true"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d={paths[name]} />
-    </svg>
-  )
-}
+
 export function MineMap({
   mineOverview,
   select,
@@ -42,7 +17,18 @@ export function MineMap({
   select: (face: string) => void
   open: (points: (MonitoringStation | SpatialMonitoringStation)[]) => void
 }) {
-  const [layers, setLayers] = useState({ faces: true, areas: true, holes: true, stations: true })
+  const viewport = useRef<HTMLDivElement>(null)
+  const [size, setSize] = useState({ width: 620, height: 620 })
+  const mineBoundaryAvailable = mineOverview.mineBoundary.length || Object.keys(mineOverview.workfaceBoundaries).length || mineOverview.roadwayPolylines.length
+  useEffect(() => {
+    const element = viewport.current
+    if (!element) return
+    const observer = new ResizeObserver(([{ contentRect }]) => {
+      if (contentRect.width && contentRect.height) setSize({ width: contentRect.width, height: contentRect.height })
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [mineBoundaryAvailable])
   const [view, setView] = useState({ scale: 1, x: 0, y: 0 })
   const drag = React.useRef<{ x: number; y: number; dx: number; dy: number } | null>(null)
   const moved = React.useRef(false)
@@ -57,16 +43,18 @@ export function MineMap({
     return [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
   }
   const [xmin, xmax, ymin, ymax] = bounds(coords)
-  const factor = Math.min(540 / Math.max(xmax - xmin, 1), 530 / Math.max(ymax - ymin, 1))
+  const factor = Math.min(Math.max(size.width - 44, 1) / Math.max(xmax - xmin, 1),
+    Math.max(size.height - 44, 1) / Math.max(ymax - ymin, 1))
   const project = ([x, y]: XY) => [(x - (xmax + xmin) / 2) * factor, ((ymax + ymin) / 2 - y) * factor]
   const points = (ring: XY[]) => ring.map((p) => project(p).join(',')).join(' ')
-  const zoom = (by: number) => setView((v) => ({ ...v, scale: Math.min(40, Math.max(1, v.scale * by)) }))
+  const zoom = (by: number) => setView(v => ({ ...v, scale: Math.min(40, Math.max(1, v.scale * by)) }))
   const selectedWorkfaceBoundary = workfaceBoundaries[selectedWorkfaceCode]
   function centerOnWorkface() {
     if (!selectedWorkfaceBoundary) return
     const [west, east, south, north] = bounds(selectedWorkfaceBoundary)
     const [x, y] = project([(west + east) / 2, (south + north) / 2])
-    setView({ x, y, scale: Math.min(30, 410 / (Math.max(east - west, north - south) * factor)) })
+    setView({ x, y, scale: Math.min(30, (size.width - 44) / Math.max((east - west) * factor, 1),
+      (size.height - 44) / Math.max((north - south) * factor, 1)) })
   }
   const stationsByCoordinate = new Map<string, (MonitoringStation | SpatialMonitoringStation)[]>()
   for (const station of mapStations) {
@@ -88,23 +76,22 @@ export function MineMap({
       return Math.hypot(x - px, y - py) * zoomScale <= 12
     })
   }
-  const labels = { faces: '工作面', areas: '积水区', holes: '钻孔', stations: '监测点' }
+  const labels = [
+    ['#447e79', '井田'], ['#2879cc', '选定工作面'], ['#6591b5', '工作面'], ['#58717a', '巷道'],
+    ['#169dcb', '积水区'], ['#99703c', '钻孔'], ['#046d6c', '监测点'],
+  ]
   return (
     <section className="panel map">
       <div className="sectionTitle">
-        <h3>
-          <Icon name="map" />
-          井田水文一张图
-        </h3>
+        <h3>井田水文一张图</h3>
         <button className="link" disabled={!selectedWorkfaceBoundary} onClick={centerOnWorkface}>
-          <Icon name="target" />
           定位工作面
         </button>
       </div>
-      <div className="viewport">
+      <div className="viewport" ref={viewport}>
         <svg
           className="geo"
-          viewBox={[view.x - 310 / zoomScale, view.y - 310 / zoomScale, 620 / zoomScale, 620 / zoomScale].join(' ')}
+          viewBox={[view.x - size.width / (2 * zoomScale), view.y - size.height / (2 * zoomScale), size.width / zoomScale, size.height / zoomScale].join(' ')}
           onPointerDown={(e) => {
             const mapSvg = e.currentTarget
             drag.current = { x: e.clientX, y: e.clientY, dx: view.x, dy: view.y }
@@ -114,8 +101,7 @@ export function MineMap({
           onPointerMove={(e) => {
             const pointerStart = drag.current
             if (!pointerStart) return
-            const mapBounds = e.currentTarget.getBoundingClientRect(),
-              ratio = 620 / Math.min(mapBounds.width, mapBounds.height) / zoomScale
+            const ratio = 1 / zoomScale
             if (Math.hypot(e.clientX - pointerStart.x, e.clientY - pointerStart.y) > 4) {
               moved.current = true
               setView({ scale: zoomScale, x: pointerStart.dx - (e.clientX - pointerStart.x) * ratio, y: pointerStart.dy - (e.clientY - pointerStart.y) * ratio })
@@ -142,7 +128,7 @@ export function MineMap({
             stroke="#447e79"
             strokeWidth={1.8 / zoomScale}
           />
-          {layers.faces &&
+          {
             Object.entries(workfaceBoundaries).map(([id, ring]) =>
               workfacesWithInvalidBoundaries.includes(id) ? (
                 <polyline
@@ -169,7 +155,7 @@ export function MineMap({
                 </polygon>
               ),
             )}
-          {layers.areas &&
+          {
             Object.entries(waterloggedAreaBoundaries).map(([id, ring]) => (
               <polygon
                 key={id}
@@ -186,7 +172,7 @@ export function MineMap({
           <g data-map-layer="roadways" fill="none" stroke="#58717a" strokeOpacity=".5" strokeWidth={1 / zoomScale} pointerEvents="none">
             {roadwayPolylines.map((line, index) => <polyline key={index} points={points(line)} />)}
           </g>
-          {layers.holes &&
+          {
             boreholeMarkers.map(({ name, xy }, i) => (
               <circle
                 key={i}
@@ -200,7 +186,7 @@ export function MineMap({
                 <title>{name}</title>
               </circle>
             ))}
-          {layers.stations &&
+          {
             [...stationsByCoordinate].map(([key, g]) => (
               <circle
                 key={key}
@@ -216,41 +202,16 @@ export function MineMap({
               </circle>
             ))}
         </svg>
-        <div className="north">
-          N<br />↑
-        </div>
+        <div className="north">↑ 北</div>
         <div className="zoom">
-          <button aria-label="放大" onClick={() => zoom(1.6)}>
-            ＋
-          </button>
-          <button aria-label="缩小" onClick={() => zoom(1 / 1.6)}>
-            −
-          </button>
-          <button aria-label="复位" onClick={() => setView({ scale: 1, x: 0, y: 0 })}>
-            ⌂
-          </button>
+          <button aria-label="放大" onClick={() => zoom(1.6)}>＋</button>
+          <button aria-label="缩小" onClick={() => zoom(1 / 1.6)}>−</button>
+          <button onClick={() => setView({ scale: 1, x: 0, y: 0 })}>全图</button>
         </div>
-        <div className="mapLabel">
-          {selectedWorkfaceCode} ·{' '}
-          {workfacesWithInvalidBoundaries.includes(selectedWorkfaceCode)
-            ? '边界待核实'
-            : registeredWorkfaceCodes.includes(selectedWorkfaceCode)
-              ? '已登记'
-              : '仅边界'}
-        </div>
+        <MapScale pixelsPerMeter={factor * zoomScale} />
       </div>
-      <div className="legend">
-        {(Object.keys(labels) as (keyof typeof labels)[]).map((key) => (
-          <button
-            key={key}
-            aria-pressed={layers[key]}
-            onClick={() => setLayers({ ...layers, [key]: !layers[key] })}
-          >
-            <i className={key} />
-            {labels[key]}
-          </button>
-        ))}
-      </div>
+      <div className="legend">{labels.map(([color, label]) =>
+        <span key={label}><i style={{ backgroundColor: color }} />{label}</span>)}</div>
     </section>
   )
 }
@@ -270,10 +231,37 @@ function ringPath(points: XY[], project: (point: XY) => XY) {
 const MAP_GRADE_COLORS = ['#139B48', '#58BA48', '#F9DA49', '#F26722', '#ED1F24'] as const
 const neutral = '#e9edf1'
 
-export function renderStaticAssessmentMap(canvas: HTMLCanvasElement, width: number, data: RoofMapsDto, map: RoofMapDto) {
+type MapCamera = { center: XY; scale: number }
+
+function roofMapCamera(data: RoofMapsDto, target: 'face' | 'mine', width: number, height: number): MapCamera {
+  const extent = target === 'face' ? data.faceBoundary : data.mineBoundary
+  const points = extent.length ? extent : data.faceBoundary
+  const xs = points.map(p => p[0]), ys = points.map(p => p[1])
+  const xmin = Math.min(...xs), xmax = Math.max(...xs), ymin = Math.min(...ys), ymax = Math.max(...ys)
+  return {
+    center: [(xmin + xmax) / 2, (ymin + ymax) / 2],
+    scale: Math.min((width - 32) / Math.max(xmax - xmin, 1), (height - 50) / Math.max(ymax - ymin, 1)),
+  }
+}
+
+function scaleBar(pixelsPerMeter: number) {
+  const targetMeters = 76 / pixelsPerMeter
+  const base = 10 ** Math.floor(Math.log10(targetMeters))
+  const meters = [1, 2, 5].map(value => value * base).findLast(value => value <= targetMeters) ?? base
+  return { width: meters * pixelsPerMeter, label: meters >= 1000 ? meters / 1000 + ' km' : meters + ' m' }
+}
+
+function MapScale({ pixelsPerMeter }: { pixelsPerMeter: number }) {
+  const scale = scaleBar(pixelsPerMeter)
+  return <div className="scaleBar"><span>{scale.label}</span><i style={{ width: scale.width }} /></div>
+}
+
+export function renderStaticAssessmentMap(
+  canvas: HTMLCanvasElement, width: number, data: RoofMapsDto, map: RoofMapDto,
+  height = Math.round(width * 0.8), camera?: MapCamera,
+) {
   const ctx = canvas.getContext('2d')
-  if (!ctx || width <= 30) return
-  const height = Math.round(width * 0.8)
+  if (!ctx || width <= 32 || height <= 50) return
   const ratio = window.devicePixelRatio || 1
   canvas.width = Math.round(width * ratio)
   canvas.height = Math.round(height * ratio)
@@ -284,18 +272,11 @@ export function renderStaticAssessmentMap(canvas: HTMLCanvasElement, width: numb
   ctx.fillRect(0, 0, width, height)
 
   const overview = map.kind === 'richness'
-  const displayExtent = overview ? data.mineBoundary : [...data.faceBoundary, ...data.roadwayPolylines.flat()]
-  const xs = displayExtent.map((p) => p[0]),
-    ys = displayExtent.map((p) => p[1])
-  const xmin = Math.min(...xs),
-    xmax = Math.max(...xs),
-    ymin = Math.min(...ys),
-    ymax = Math.max(...ys)
-  const scale = Math.min((width - 32) / (xmax - xmin), (height - 46) / (ymax - ymin))
-  if (scale <= 0) return
+  const { center, scale } = camera ?? roofMapCamera(data, overview ? 'mine' : 'face', width, height)
+  if (!Number.isFinite(scale) || scale <= 0) return
   const project = ([x, y]: XY): XY => [
-    width / 2 + (x - (xmin + xmax) / 2) * scale,
-    height / 2 - (y - (ymin + ymax) / 2) * scale,
+    width / 2 + (x - center[0]) * scale,
+    height / 2 - (y - center[1]) * scale,
   ]
   const mine = overview ? ringPath(data.mineBoundary, project) : null
   const face = ringPath(data.faceBoundary, project)
@@ -351,39 +332,22 @@ export function renderStaticAssessmentMap(canvas: HTMLCanvasElement, width: numb
   const faceTop = data.faceBoundary.reduce((northmost, point) => point[1] > northmost[1] ? point : northmost)
   const [x, y] = project(faceTop)
   const labelWidth = ctx.measureText(data.workface).width
-  const labelX = Math.max(5, Math.min(width - labelWidth - 5, x - labelWidth / 2))
-  const labelY = overview ? 16 : Math.max(16, Math.min(height - 6, y - 8))
+  const labelX = x - labelWidth / 2
+  const labelY = y - 8
   if (mine) {
     ctx.font = '11px sans-serif'
-    const positions = data.samples
-      .map(({ id, point }) => ({ id, point: project(point) }))
-      .filter(({ point: [px, py] }) => ctx.isPointInPath(mine, px * sx, py * sy))
-      .sort((a, b) => a.point[1] - b.point[1])
-    const nextY = [18, 18]
-    for (const {
-      id,
-      point: [px, py],
-    } of positions) {
-      const side = px < width / 2 ? 0 : 1
-      const tx = side
-        ? Math.min(width - 4, project([xmax, 0])[0] + ctx.measureText(id).width + 6)
-        : Math.max(4, project([xmin, 0])[0] - ctx.measureText(id).width - 6)
-      const ty = Math.max(nextY[side], py)
-      nextY[side] = ty + 14
-      ctx.beginPath()
-      ctx.moveTo(px, py)
-      ctx.lineTo(side ? tx - ctx.measureText(id).width - 2 : tx + ctx.measureText(id).width + 2, ty)
-      ctx.lineWidth = 0.8
-      ctx.strokeStyle = '#374658'
-      ctx.stroke()
+    for (const { id, point } of data.samples) {
+      const [px, py] = project(point)
+      if (!ctx.isPointInPath(mine, px * sx, py * sy)) continue
       ctx.beginPath()
       ctx.arc(px, py, 2.5, 0, Math.PI * 2)
       ctx.fillStyle = '#142d40'
       ctx.fill()
-      ctx.textAlign = side ? 'right' : 'left'
-      ctx.fillText(id, tx, ty + 4)
+      ctx.strokeStyle = '#fff'
+      ctx.lineWidth = 2
+      ctx.strokeText(id, px + 4, py - 4)
+      ctx.fillText(id, px + 4, py - 4)
     }
-    ctx.textAlign = 'left'
   }
   ctx.font = 'bold 12px sans-serif'
   ctx.lineWidth = 3
@@ -393,59 +357,145 @@ export function renderStaticAssessmentMap(canvas: HTMLCanvasElement, width: numb
   ctx.fillText(data.workface, labelX, labelY)
   ctx.fillStyle = '#344353'
   ctx.fillText('↑ 北', 8, 16)
+  const bar = scaleBar(scale)
+  ctx.strokeStyle = ctx.fillStyle
+  ctx.lineWidth = 1
+  ctx.beginPath()
+  ctx.moveTo(10, height - 13)
+  ctx.lineTo(10, height - 8)
+  ctx.lineTo(10 + bar.width, height - 8)
+  ctx.lineTo(10 + bar.width, height - 13)
+  ctx.stroke()
+  ctx.fillText(bar.label, 10, height - 16)
 }
 
-export function RoofMapCanvas({ data, map }: { data: RoofMapsDto; map: RoofMapDto }) {
+export function RoofMapCanvas({ data, map, interactive = false }: { data: RoofMapsDto; map: RoofMapDto; interactive?: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null)
+  const [size, setSize] = useState({ width: 0, height: 0 })
+  const [camera, setCamera] = useState<MapCamera>()
+  const drag = useRef<{ pointer: XY; camera: MapCamera }>()
   useEffect(() => {
-    const element = canvas.current!
-    const container = element.parentElement!
-    const observer = new ResizeObserver(() => renderStaticAssessmentMap(element, container.clientWidth, data, map))
-    observer.observe(container)
+    const element = canvas.current?.parentElement
+    if (!element) return
+    const observer = new ResizeObserver(([{ contentRect }]) => setSize({ width: contentRect.width, height: contentRect.height }))
+    observer.observe(element)
     return () => observer.disconnect()
-  }, [data, map])
-  return h(
-    'figure',
-    { style: { minWidth: 0, margin: 0 } },
-    h('figcaption', { style: { textAlign: 'center', fontWeight: 600, marginBottom: 6 } }, map.title),
-    h('canvas', {
-      ref: canvas,
-      'data-roof-map': map.kind,
-      role: 'img',
-      'aria-label': `${data.workface} · ${map.title}`,
-      style: { display: 'block', width: '100%', aspectRatio: '5 / 4' },
-    }),
-    h(
-      'ul',
-      {
-        style: {
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: '3px 12px',
-          padding: 0,
-          margin: '6px 0 0',
-          listStyle: 'none',
-          fontSize: 12,
-        },
-      },
-      [...map.levels, '未参与分级'].map((name, i) =>
-        h(
-          'li',
-          { key: name },
-          h('span', {
-            style: {
-              display: 'inline-block',
-              width: 11,
-              height: 11,
-              marginRight: 4,
-              border: '1px solid #657283',
-              background: MAP_GRADE_COLORS[i] ?? neutral,
-              verticalAlign: 'middle',
-            },
-          }),
-          name,
-        ),
-      ),
-    ),
-  )
+  }, [])
+  const { width, height } = size
+  const fitted = (target: 'face' | 'mine') => roofMapCamera(data, target, width, height)
+  const view = camera ?? fitted(map.kind === 'richness' ? 'mine' : 'face')
+  useEffect(() => {
+    if (canvas.current) renderStaticAssessmentMap(canvas.current, width, data, map, height, view)
+  }, [data, map, width, height, view.center[0], view.center[1], view.scale])
+  const zoom = (factor: number) => {
+    const min = fitted('mine').scale / 2
+    const max = fitted('face').scale * 20
+    setCamera({ ...view, scale: Math.max(min, Math.min(max, view.scale * factor)) })
+  }
+  return <figure className={interactive ? 'roofFigure interactive' : 'roofFigure'}>
+    {!interactive && <figcaption>{map.title}</figcaption>}
+    <div className="roofViewport">
+      <canvas ref={canvas} data-roof-map={map.kind} role="img" aria-label={data.workface + ' · ' + map.title}
+        onPointerDown={interactive ? e => {
+          drag.current = { pointer: [e.clientX, e.clientY], camera: view }
+          e.currentTarget.setPointerCapture(e.pointerId)
+        } : undefined}
+        onPointerMove={interactive ? e => {
+          const start = drag.current
+          if (!start) return
+          const { center, scale } = start.camera
+          setCamera({ center: [center[0] - (e.clientX - start.pointer[0]) / scale,
+            center[1] + (e.clientY - start.pointer[1]) / scale], scale })
+        } : undefined}
+        onLostPointerCapture={() => { drag.current = undefined }} />
+      {interactive && <div className="zoom">
+        <button onClick={() => setCamera(fitted('face'))}>定位工作面</button>
+        <button onClick={() => setCamera(fitted('mine'))}>全图</button>
+        <button aria-label="放大" onClick={() => zoom(1.5)}>＋</button>
+        <button aria-label="缩小" onClick={() => zoom(1 / 1.5)}>−</button>
+      </div>}
+    </div>
+    <div className="legend">{[...map.levels, '未参与分级', '巷道', '目标工作面'].map((name, i) =>
+      <span key={name}><i style={{ backgroundColor: [...MAP_GRADE_COLORS, neutral, '#697579', '#8f1221'][i] }} />{name}</span>
+    )}</div>
+  </figure>
+}
+
+export function HistoryChart({ snapshot, bars = false }: { snapshot: HistoryMonitoringSnapshot; bars?: boolean }) {
+  const [hoverIndex, setHoverIndex] = useState<number>()
+  const [width, setWidth] = useState(260)
+  const chart = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!chart.current) return
+    const observer = new ResizeObserver(([{ contentRect }]) => {
+      if (contentRect.width > 0) setWidth(Math.max(150, Math.floor(contentRect.width)))
+    })
+    observer.observe(chart.current)
+    return () => observer.disconnect()
+  }, [snapshot])
+  const left = 43, right = width - 10, top = 10, bottom = 63
+  const constantY = bars ? bottom : (top + bottom) / 2
+  const formatTime = (time: string) => Date.parse(time.replace(' ', 'T') + '+08:00')
+  const { samples, trace, min, max, validCount } = useMemo(() => {
+    const times = snapshot.readings.map(reading => formatTime(reading.time))
+    const start = formatTime(snapshot.job.start), end = formatTime(snapshot.job.end)
+    const usable = (row: HistoryMonitoringSnapshot['readings'][number]) => row.status === '有效' && row.value !== null
+    let min = bars ? 0 : Infinity, max = bars ? 0 : -Infinity, validCount = 0
+    for (const row of snapshot.readings) {
+      if (!usable(row) || row.value === null) continue
+      min = Math.min(min, row.value)
+      max = Math.max(max, row.value)
+      validCount++
+    }
+    const samples = times.map((time, i) => {
+      const row = snapshot.readings[i]
+      return {
+        x: left + (right - left) * (time - start) / (end - start),
+        y: usable(row) && row.value !== null ? min === max ? constantY
+          : bottom - (bottom - top) * (row.value - min) / (max - min) : null,
+      }
+    })
+    const zero = min === max ? constantY : bottom - (bottom - top) * (0 - min) / (max - min)
+    const trace = samples.map(({ x, y }, index) => {
+      if (y === null) return ''
+      const point = x.toFixed(2) + ' ' + y.toFixed(2)
+      if (bars) return 'M' + x.toFixed(2) + ' ' + zero.toFixed(2) + 'V' + y.toFixed(2)
+      if (index > 0 && samples[index - 1].y !== null) return 'L' + point
+      return 'M' + point + 'h.01M' + point
+    }).join('')
+    return { samples, trace, min, max, validCount }
+  }, [snapshot, bars, right])
+  if (!snapshot.readings.length) return <p className="empty">暂无数据{snapshot.unit && ' · ' + snapshot.unit}</p>
+  const active = hoverIndex === undefined ? undefined : snapshot.readings[hoverIndex]
+  const marker = hoverIndex === undefined ? undefined : samples[hoverIndex]
+  const closest = (x: number) => {
+    let lo = 0, hi = samples.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (samples[mid].x < x) lo = mid + 1
+      else hi = mid
+    }
+    return lo && x - samples[lo - 1].x < samples[lo].x - x ? lo - 1 : lo
+  }
+  return <div className="rawChart" ref={chart} onPointerLeave={() => setHoverIndex(undefined)}>
+    {!validCount && <p className="empty">暂无有效读数</p>}
+    {validCount > 0 && <svg viewBox={'0 0 ' + width + ' 81'} role="img" aria-label="原始历史读数" onPointerMove={event => {
+      const rect = event.currentTarget.getBoundingClientRect()
+      setHoverIndex(closest((event.clientX - rect.left) * width / rect.width))
+    }}>
+      <path d={'M' + left + ' ' + top + 'V' + bottom + 'H' + right + 'M' + left + ' ' + top + 'H' + right} className="chartAxes" />
+      <text x={left - 5} y={(min === max ? constantY : top) + 4} textAnchor="end">
+        {Number(max.toPrecision(5))}
+      </text>
+      {min !== max && <text x={left - 5} y={bottom + 3} textAnchor="end">{Number(min.toPrecision(5))}</text>}
+      <text x={left} y={78}>{snapshot.job.start.slice(5, 16)}</text>
+      <text x={right} y={78} textAnchor="end">{snapshot.job.end.slice(5, 16)}</text>
+      <path className="chartTrace" strokeWidth={bars ? 2.4 : 1.35} d={trace} />
+      {marker && <g><path d={'M' + marker.x + ' ' + top + 'V' + bottom} className="chartCursor" />
+        {marker.y !== null && <circle cx={marker.x} cy={marker.y} r={3} fill="#0065ff" />}</g>}
+    </svg>}
+    <small className="chartTime">末次采集 {snapshot.readings.at(-1)?.time}{snapshot.unit && ' · 单位 ' + snapshot.unit}</small>
+    {active && <div className="chartTooltip" role="status">{active.time}（北京时间）<br />
+      {active.value ?? '—'} {snapshot.unit} · {active.status}</div>}
+  </div>
 }

@@ -2,10 +2,11 @@ import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { HomePage } from './HomePage.tsx'
 import { ResultPage } from './ResultPage.tsx'
 import { styles } from './styles.ts'
-import { readSnapshot, fetchWorkspaceResource, submitWorkspaceTaskAndWaitForReceipt } from './workspace-api.ts'
-import { SNAPSHOT_ID_PATTERN } from '../contracts.ts'
+import { readSnapshot, fetchWorkspaceResource, submitWorkspaceTaskAndWaitForReceipt, WorkspaceTaskFinishedError } from './workspace-api.ts'
+import { historyKey, SNAPSHOT_ID_PATTERN } from '../contracts.ts'
 import type {
-  AssessmentPageSnapshot, CurrentMonitoringSnapshot, HistoryMonitoringSnapshot, MineOverview, WorkspaceTaskRequest, WorkspaceTaskReceipt,
+  AssessmentPageSnapshot, CurrentMonitoringSnapshot, HistoryMonitoringSnapshot, HistoryQuery, MineOverview,
+  WorkspaceTaskRequest, WorkspaceTaskReceipt,
 } from '../contracts.ts'
 
 // 只记本标签页的结果引用。刷新或重新打开时必须重新走资源授权。
@@ -27,13 +28,16 @@ function writeSavedWorkspaceReference(session: string, key: string, serializedVa
   }
 }
 
+export type HistoryEntry = { snapshot?: HistoryMonitoringSnapshot; status: string }
+
 function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
   const [mineOverview, setMineOverview] = useState<MineOverview>(),
     [currentMonitoring, setCurrentMonitoring] = useState<CurrentMonitoringSnapshot>(),
-    [monitoringHistory, setMonitoringHistory] = useState<HistoryMonitoringSnapshot>()
+    [monitoringHistory, setMonitoringHistory] = useState<Record<string, HistoryEntry>>({})
   const [assessmentSnapshot, setAssessmentSnapshot] = useState<{ snapshot: AssessmentPageSnapshot; receipt: WorkspaceTaskReceipt }>(),
     [isResultPageVisible, setResultPageVisible] = useState(false)
   const [overviewError, setOverviewError] = useState('')
+  const [workfaceLoading, setWorkfaceLoading] = useState(false)
   const [taskStatus, setTaskStatus] = useState(''),
     [taskError, setTaskError] = useState('')
   const workspaceLifetime = useRef<AbortController>(new AbortController()),
@@ -44,6 +48,7 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
     overviewRequest.current?.abort()
     const abortController = new AbortController()
     overviewRequest.current = abortController
+    setWorkfaceLoading(true)
     try {
       const overview = await fetchWorkspaceResource<MineOverview>(id, 'catalog', abortController.signal, workfaceCode ? { workface: workfaceCode } : {})
       if (!abortController.signal.aborted) {
@@ -55,6 +60,8 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
         setMineOverview(undefined)
         setOverviewError('资料未加载，请核对当前会话的水害研判权限。')
       }
+    } finally {
+      if (!abortController.signal.aborted) setWorkfaceLoading(false)
     }
   }
   function navigateToResultPage(isVisible: boolean) {
@@ -126,33 +133,56 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
       if (!signal.aborted) setTaskStatus('')
     }
   }
-  async function executeWorkspaceTask(job: WorkspaceTaskRequest) {
+  function updateHistory(job: HistoryQuery, entry: HistoryEntry) {
+    setMonitoringHistory(previous => {
+      const key = historyKey(job)
+      const next = Object.entries(previous).filter(([existing]) => existing !== key)
+      // 会话内保留近期的已授权快照，按点号、区间和采样类型精确读取。
+      return Object.fromEntries([...next.slice(-23), [key, entry]])
+    })
+  }
+
+  async function executeWorkspaceTasks(request: WorkspaceTaskRequest | HistoryQuery[]) {
     if (isTaskInFlight.current) return
+    const jobs = Array.isArray(request) ? [...new Map(request.map(job => [historyKey(job), job])).values()] : [request]
+    if (!jobs.length) return
     const signal = workspaceLifetime.current.signal
     isTaskInFlight.current = true
     setTaskError('')
-    setTaskStatus('正在提交至当前会话…')
-    if (job.mode === 'assessment') {
-      setAssessmentSnapshot(undefined)
-      navigateToResultPage(false)
-    }
-    if (job.mode === 'history') setMonitoringHistory(undefined)
-    if (job.mode === 'current') setCurrentMonitoring(undefined)
-    writeSavedWorkspaceReference(id, job.mode, null)
     try {
-      const binding = await retainedSession.current?.ready
-      if (binding?.sessionId !== id) throw Error('会话尚未就绪。')
-      const receipt = await submitWorkspaceTaskAndWaitForReceipt(binding, job, signal, setTaskStatus)
-      const workspaceSnapshot = await readSnapshot(receipt, signal)
-      signal.throwIfAborted()
-      if ('assessment' in workspaceSnapshot) {
-        setAssessmentSnapshot({ snapshot: workspaceSnapshot, receipt })
-        navigateToResultPage(true)
-      } else if ('unit' in workspaceSnapshot) setMonitoringHistory(workspaceSnapshot)
-      else setCurrentMonitoring(workspaceSnapshot)
-      if (job.mode !== 'history') writeSavedWorkspaceReference(id, job.mode, JSON.stringify(receipt))
-    } catch (error) {
-      if (!signal.aborted) setTaskError(error instanceof Error ? error.message : '执行失败，请检查会话。')
+      for (const [index, job] of jobs.entries()) {
+        signal.throwIfAborted()
+        const prefix = jobs.length > 1 ? `历史 ${index + 1}/${jobs.length} · ` : ''
+        setTaskStatus(prefix + '正在提交至当前会话…')
+        if (job.mode === 'history') updateHistory(job, { status: '正在获取…' })
+        if (job.mode === 'current') {
+          setCurrentMonitoring(undefined)
+          writeSavedWorkspaceReference(id, 'current', null)
+        }
+        let taskFinished = false
+        try {
+          const binding = await retainedSession.current?.ready
+          if (binding?.sessionId !== id) throw Error('会话尚未就绪。')
+          const receipt = await submitWorkspaceTaskAndWaitForReceipt(binding, job, signal, status => setTaskStatus(prefix + status))
+          taskFinished = true
+          const snapshot = await readSnapshot(receipt, signal)
+          signal.throwIfAborted()
+          if ('assessment' in snapshot) {
+            setAssessmentSnapshot({ snapshot, receipt })
+            navigateToResultPage(true)
+          } else if ('unit' in snapshot) {
+            updateHistory(snapshot.job, { snapshot, status: '' })
+          } else setCurrentMonitoring(snapshot)
+          if (job.mode !== 'history') writeSavedWorkspaceReference(id, job.mode, JSON.stringify(receipt))
+        } catch (error) {
+          if (signal.aborted) break
+          const message = error instanceof Error ? error.message : '执行失败，请检查会话。'
+          if (job.mode === 'history') updateHistory(job, { status: '获取失败 · ' + message })
+          setTaskError(message)
+          // 无法确认上一轮已结束时，停止批次，避免追加会话任务。
+          if (!taskFinished && !(error instanceof WorkspaceTaskFinishedError)) break
+        }
+      }
     } finally {
       isTaskInFlight.current = false
       if (!signal.aborted) setTaskStatus('')
@@ -169,7 +199,8 @@ function SessionWorkspace({ sessions, id }: { sessions: any; id: string }) {
             current={currentMonitoring}
             history={monitoringHistory}
             busy={taskStatus}
-            run={executeWorkspaceTask}
+            workfaceLoading={workfaceLoading}
+            run={executeWorkspaceTasks}
             error={taskError}
             last={
               assessmentSnapshot && assessmentSnapshot.snapshot.assessment.workfaceCode === mineOverview.selectedWorkfaceCode ? () => void reopenAssessment() : undefined

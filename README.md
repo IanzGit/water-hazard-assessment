@@ -73,8 +73,8 @@ Z6 长观孔通过 JSON 水文测点的「平台点号」与配置的 `code` 精
 ## 维护入口
 
 - 资料浏览由 [Host](src/host.ts) 校验会话和工具权限，[矿井资料](src/services/roof-water-warning/mine-data.ts) 加载单矿配置、校验边界或读取指定原始表。
-- 当前值和历史由[监测工具](src/tools/water-hazard-monitoring.ts)在会话内发起，[动态模块](src/services/roof-water-warning/dynamic-assessment.ts)共用测点、时间和单位校验。浏览保留合法重复和无效状态，研判只使用满足判据的有效读数。
-- [研判工具](src/tools/analyze-roof-water-warning.ts)调用[业务入口](src/services/roof-water-warning/index.ts)执行一次评估。聊天正文和工作台快照使用同一份成果，[结果页](src/client/ResultPage.tsx)从授权快照展现和导出。
+- 首页展示积水区、钻孔单位涌水量、选定工作面参数和煤厚。实时刷新与四类历史查询由[监测工具](src/tools/water-hazard-monitoring.ts)在会话内执行。历史统一使用原始采样，按点号和起止时间缓存，逐个等待前一任务回执。详情可查看有效、无效及合法重复记录。[动态模块](src/services/roof-water-warning/dynamic-assessment.ts)共用测点、时间和单位校验。
+- [研判工具](src/tools/analyze-roof-water-warning.ts)调用[业务入口](src/services/roof-water-warning/index.ts)执行一次评估。概览与分析报告共用本次授权快照和指标格式。规则表复用[共享判据](src/contracts.ts)及快照记载的试算参数。下载 HTML 和 A4 打印前复核授权，离线报告包含图件、图例和规则。
 
 ## 本地验收
 
@@ -87,7 +87,7 @@ pnpm --filter @coal/water-hazard-assessment test:workspace
 pnpm --filter @coal/water-hazard-assessment test:browser
 ```
 
-测试使用本地 JSON 和模拟历史响应。`test:workspace` 从 DSH 平台的 `apps/web` 读取 Playwright，平台目录默认按应用安装位置推导，也可设置 `DSH_PLATFORM_ROOT`。它在 Chromium 加载已构建的客户端，模拟会话事件和上游，检查地图、四种时间范围、任务存档与工具返回一致、同轮结论、HTML、A4 打印、窄屏、刷新及撤权。设置 `WH_VERIFY_DELAY=1` 可额外等待 61 秒再导出。真实环境须单独核对模型是否调用匹配的工具、平台数据口径与权限，检查无工具、撤权、跨用户及切换会话时不会返回其他结果。
+测试使用本地 JSON 和模拟历史响应。`test:workspace` 从 DSH 平台的 `apps/web` 读取 Playwright，平台目录默认按应用安装位置推导，也可设置 `DSH_PLATFORM_ROOT`。它在 Chromium 的模拟 DSH 内容区加载已构建的客户端，使用真实插件工具和 Host 路由，模拟会话事件和上游。验收涵盖独立巷道、原始历史切换与分页、十类规则、紧急规则与乘积矩阵、缺项、报告和概览一致性、离线 HTML、A4 打印、窗口尺寸、会话隔离及撤权。设置 `WH_VERIFY_DELAY=1` 可额外等待 61 秒再导出。真实环境须单独核对模型是否调用匹配的工具、平台数据口径与权限，检查无工具、撤权、跨用户及切换会话时不会返回其他结果。
 
 `test:browser` 是聊天图件的交互预览。浏览器夹具只监听回环地址，打开终端给出的 URL，核对三图和图例。缩窄窗口应自动换行，切换会话后不显示旧图，刷新已领取的地址不补图。点击“新研判”可再次验证。用 Ctrl+C 停止。自动浏览器验收使用 `test:workspace`。
 

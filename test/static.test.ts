@@ -101,7 +101,7 @@ test('红柳当前 JSON 复算，井田图与两张工作面图分别使用约�
   assert.deepEqual(spatialFiles, [{ file: mine.spatialDataFile, sha256: createHash('sha256').update(bytes).digest('hex') }])
   const result = await analyzeStaticWaterHazard(mine, face, spatial, signal)
   const { partitionResults, descriptions, mapData } = result
-  assert.deepEqual(Object.keys(result).sort(), ['descriptions', 'mapData', 'partitionResults'])
+  assert.deepEqual(Object.keys(result).sort(), ['descriptions', 'mapData', 'partitionResults', 'ruleParameters'])
   assert.deepEqual(Object.keys(mapData!).sort(), ['faceBoundary', 'maps', 'mineBoundary', 'roadwayPolylines', 'samples', 'version', 'workface'])
   assert.deepEqual(Object.keys(partitionResults).sort(), ['staticHazard', 'waterConductingChannel', 'waterRichness'])
   assert.deepEqual(mapData?.maps.map(map => map.kind), ['richness', 'channel', 'hazard'])

@@ -24,6 +24,9 @@ export async function fetchWorkspaceResource<T>(
   return res.json()
 }
 
+// 批量历史查询遇到错误时，仅在已确认上一轮结束后继续。
+export class WorkspaceTaskFinishedError extends Error {}
+
 // 先匹配原生提交，再按 turn/start 的 seq、根会话、工具参数和唯一结果引用匹配。
 // 同轮可能批量消费多条输入，多个候选时拒绝猜测。
 export function findMatchingTaskReceipt(
@@ -54,14 +57,15 @@ export function findMatchingTaskReceipt(
     if (event.type === 'turn/start') throw Error('未找到完整执行记录。')
     if (event.type === 'user/message' && event.data.source?.kind === 'user') userMessageCount++
     if (event.type === 'turn/end') {
-      if (event.data.turn !== turnStart.data.turn || event.data.reason?.kind !== 'completed') {
-        throw Error('本轮执行中断，请在会话中核对后重试。')
+      if (event.data.turn !== turnStart.data.turn) throw Error('当前会话记录不完整，请重新执行。')
+      if (event.data.reason?.kind !== 'completed') {
+        throw new WorkspaceTaskFinishedError('本轮执行中断，请在会话中核对后重试。')
       }
       if (userMessageCount !== 1 || toolCallCount > 1 || receiptsById.size > 1) {
-        throw Error('本轮包含多条输入、多个调用或多个结果，请单独重试。')
+        throw new WorkspaceTaskFinishedError('本轮包含多条输入、多个调用或多个结果，请单独重试。')
       }
       const receipt = receiptsById.values().next().value
-      if (!receipt || hasToolFailure) throw Error('会话未返回匹配的工具结果，请检查工具权限和会话回复。')
+      if (!receipt || hasToolFailure) throw new WorkspaceTaskFinishedError('会话未返回匹配的工具结果，请检查工具权限和会话回复。')
       // 返回本轮唯一且匹配工具调用的快照回执，包含归属会话、轮次、请求与快照 ID。
       return receipt
     }

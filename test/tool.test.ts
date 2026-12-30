@@ -97,7 +97,7 @@ test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，�
   assert.equal(result.assessment.sources.hasMonitoringRequests, true)
   assert.ok(!result.assessment.sources.monitoringSources?.requests.some(request => request.path === '/Monitor/MPoint/GetPointInfo'))
   assert.equal(result.assessment.dynamicAssessment?.boreholeWaterLevel.waterLevelDropM,0.5)
-  assert.deepEqual(Object.keys(result.assessment.staticAssessment!).sort(), ['descriptions', 'partitionResults'])
+  assert.deepEqual(Object.keys(result.assessment.staticAssessment!).sort(), ['descriptions', 'partitionResults', 'ruleParameters'])
   const comprehensive = result.assessment.comprehensiveAssessment!
   assert.equal(comprehensive.method,'emergency')
   assert.equal(comprehensive.emergencyRuleId,'R1')

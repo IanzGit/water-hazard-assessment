@@ -91,6 +91,7 @@ export type AssessmentPageSnapshot = Omit<AssessmentSnapshot, 'assessment'> & {
       configurationRevision: string | null
       spatialFileNames: string[]
       hasMonitoringRequests: boolean
+      monitoringSystem?: MonitoringSource['system'] | null
     }
   }
 }
@@ -104,19 +105,25 @@ export type MineOverview = {
   selectedWorkfaceCode: string
   registeredWorkfaceCodes: string[]
   workfacesWithInvalidBoundaries: string[]
-  aquifer: string
+  fractureMiningRatio: number | null
+  protectionFactor: number | null
   warnings: string[]
   mineBoundary: XY[]
   roadwayPolylines: XY[][]
   workfaceBoundaries: Record<string, XY[]>
   waterloggedAreaBoundaries: Record<string, XY[]>
   boreholeMarkers: { name: string; xy: XY }[]
-  boreholeCount: number
   monitoringStations: MonitoringStation[]
   unboundMonitoringStations: SpatialMonitoringStation[]
-  primaryMonitoringStations: { name: string; code: string }[]
+  primaryMonitoringStations: { code: string; metric: MonitoringMetric }[]
   coalThicknessSamples: { positionM: number; thicknessM: number | null }[]
 }
+export type HistoryQuery = Extract<MonitoringQuery, { mode: 'history' }>
+
+export function historyKey({ code, start, end, interval }: HistoryQuery) {
+  return JSON.stringify([code, start, end, interval])
+}
+
 export function matchesWorkspaceTask(left: WorkspaceTaskRequest, right: WorkspaceTaskRequest) {
   if (left.mode === 'current') return right.mode === 'current'
   if (left.mode === 'assessment') return right.mode === 'assessment' && left.workface === right.workface
@@ -135,11 +142,57 @@ export const STATIC_ZONE_DEFINITIONS = {
   hazard: { title: '静态危险性', unit: '', levels: ['相对安全区', '较安全区', '过渡区', '较危险区', '危险区'] },
 }
 
+// 业务计算和规则表共用边界。通道和距离按严格小于升档，其余数值区间含下限。
+export const ZONE_THRESHOLDS = {
+  richness: [0.0906, 0.1112, 0.1319, 0.1526],
+  channel: [15, 10, 5, 0],
+  hazard: [1.5, 2.5, 3.5, 4.5],
+} as const
+export const DISTANCE_THRESHOLDS = [120, 90, 60, 30] as const
+export const INFLOW_THRESHOLDS = [30, 50, 80, 100] as const
+export const DRAINAGE_THRESHOLDS = [22584, 47186, 71788, 96390] as const
+export const RAINFALL_THRESHOLDS = { 3: [[50, 3], [100, 4]], 6: [[50, 2]], 12: [[50, 1]] } as const
+export const WATER_LEVEL_THRESHOLDS = [[0.7, 0.1], [0.9, 0.2], [1.5, 0.3], [2, 0.5]] as const
+export const WATER_SOURCE_THRESHOLDS_THOUSANDTHS = [633, 1055, 1477] as const
+export const MATRIX_SCORE_THRESHOLDS = [4, 12] as const
+export const PROTECTION_FORMULA = { minHeight: 1, maxHeight: 10, splitHeight: 3, multiplier: 20, offset: 10 } as const
+
+export function zoneGrade(kind: StaticMapKind, value: number) {
+  return 1 + ZONE_THRESHOLDS[kind].filter(limit => kind === 'channel' ? value < limit : value >= limit).length
+}
+
+export function hazardIndexForGrades(richnessGrade: number, channelGrade: number, richnessWeight: number, channelWeight: number) {
+  return richnessWeight * richnessGrade + channelWeight * channelGrade
+}
+
+export function matrixWarningGrade(score: number): 1 | 3 | 4 {
+  return score <= MATRIX_SCORE_THRESHOLDS[0] ? 1 : score <= MATRIX_SCORE_THRESHOLDS[1] ? 3 : 4
+}
+
+export function monitoringCompositeForGrades(waterLevel: number | null, inflow: number | null): MonitoringComposite {
+  const grades = [waterLevel, inflow]
+  const hasMissingGrade = grades.includes(null)
+  const orangeCount = grades.filter(grade => grade === 3).length
+  const yellowCount = grades.filter(grade => grade === 2).length
+  const isConfirmedRed = grades.includes(4) || orangeCount === 2
+  const minimumGrade = orangeCount || yellowCount === 2 ? 3 : yellowCount ? 2 : 0
+  return {
+    warningGrade: isConfirmedRed ? 4 : hasMissingGrade ? null : minimumGrade,
+    minimumWarningGrade: !isConfirmedRed && hasMissingGrade && minimumGrade > 0 ? minimumGrade : null,
+  }
+}
+
 type StaticPartition = {
   grade: number | null
   unavailableReason: string | null
 }
 export type StaticAssessmentResult = {
+  ruleParameters?: {
+    fractureMiningRatio: number | null
+    protectionFactor: number | null
+    spacingM: number | null
+    hazardWeights: { richness: number; channel: number } | null
+  }
   partitionResults: {
     waterRichness: StaticPartition & { specificCapacity: number | null }
     waterConductingChannel: StaticPartition & { protectionMarginM: number | null }
@@ -181,7 +234,7 @@ export type DynamicAssessmentResult = {
     pointCode: string | null
     increasePercent: number | null
     warningGrade: number | null
-    description: string
+    description: string | null
     unavailableReason: string | null
   }
   drainage: {
@@ -265,7 +318,7 @@ export type RoofWaterAssessmentResult = {
 // 聊天、页面和报告共用的展示映射，仅格式化本次研判结果。
 export const ASSESSMENT_MISSING_VALUE = '—'
 
-function formatAssessmentValue(value: number | null, unit: string, decimals: number) {
+export function formatAssessmentValue(value: number | null, unit: string, decimals: number) {
   return value === null ? ASSESSMENT_MISSING_VALUE : `${Number(value.toFixed(decimals))} ${unit}`.trimEnd()
 }
 
@@ -273,7 +326,7 @@ export function formatWarningGrade(grade: number | null) {
   return grade === null ? ASSESSMENT_MISSING_VALUE : WARNING_NAMES[grade]
 }
 
-function formatRainfallCondition(condition: number | null) {
+export function formatRainfallCondition(condition: number | null) {
   return condition === null ? ASSESSMENT_MISSING_VALUE : condition === 0 ? '未达雨量阈值' : WARNING_NAMES[condition] + '雨量条件'
 }
 

@@ -32,8 +32,8 @@ test('地图含图纸测点，实时台账只含有点号测点', async () => {
   const source = await loadMineDataContext(config, signal)
   const c = await loadMineOverview(source, null)
   assert.deepEqual(Object.keys(c).sort(), [
-    'mineName', 'selectedWorkfaceCode', 'registeredWorkfaceCodes', 'workfacesWithInvalidBoundaries', 'aquifer', 'warnings',
-    'mineBoundary', 'roadwayPolylines', 'workfaceBoundaries', 'waterloggedAreaBoundaries', 'boreholeMarkers', 'boreholeCount',
+    'mineName', 'selectedWorkfaceCode', 'registeredWorkfaceCodes', 'workfacesWithInvalidBoundaries', 'fractureMiningRatio', 'protectionFactor', 'warnings',
+    'mineBoundary', 'roadwayPolylines', 'workfaceBoundaries', 'waterloggedAreaBoundaries', 'boreholeMarkers',
     'monitoringStations', 'unboundMonitoringStations', 'primaryMonitoringStations', 'coalThicknessSamples',
   ].sort())
   const stations = await loadPlatformStationCodes(source)
@@ -53,14 +53,21 @@ test('地图含图纸测点，实时台账只含有点号测点', async () => {
     ],
     [29, 19, 11],
   )
-  assert.equal(c.primaryMonitoringStations.length, 4)
+  assert.equal(c.fractureMiningRatio, source.mine.workfaces[c.selectedWorkfaceCode].fractureMiningRatio)
+  assert.equal(c.protectionFactor, source.mine.workfaces[c.selectedWorkfaceCode].protectionFactor)
+  assert.deepEqual(c.primaryMonitoringStations, [
+    { metric: 'rainfall', code: (source.mine.rainfall as { code: string }).code },
+    { metric: 'inflow', code: (source.mine.inflow as { code: string }).code },
+    { metric: 'drainage', code: (source.mine.drainage as { code: string }).code },
+    { metric: 'borehole', code: (source.mine.boreholes as Record<string, { code: string }>).Z6.code },
+  ])
   assert.equal(Object.keys(c.workfaceBoundaries).length, 6)
   assert.deepEqual(c.workfacesWithInvalidBoundaries.sort(), [])
   await assert.rejects(loadMineDataContext({ ...config, allowedMineIds: [] }, signal))
   await assert.rejects(loadStaticDataTable(source, '../../mines.yaml'))
 })
 
-test('煤厚明细保留原值，曲线只用进尺，未核实的边界仅供展示', async t => {
+test('煤厚明细保留原值，列表按进尺，未核实的边界仅供展示', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'water-hazard-overview-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   await writeFile(join(directory, 'mines.yaml'), [
@@ -93,7 +100,9 @@ test('煤厚明细保留原值，曲线只用进尺，未核实的边界仅供�
   assert.deepEqual(overview.workfacesWithInvalidBoundaries, ['F1', 'F2'])
   assert.equal(overview.workfaceBoundaries.F1, undefined)
   assert.equal(overview.workfaceBoundaries.F2.length, 3)
-  assert.equal(overview.boreholeCount, 2)
+  assert.equal(overview.fractureMiningRatio, null)
+  assert.equal(overview.protectionFactor, null)
+  assert.equal((await loadStaticDataTable(mineContext, 'holes')).length, 2)
   assert.deepEqual(overview.boreholeMarkers, [{ name: 'A', xy: [1, 2] }])
   assert.deepEqual(overview.coalThicknessSamples, [
     { positionM: 0, thicknessM: 2 }, { positionM: 10, thicknessM: null }, { positionM: 20, thicknessM: null },
@@ -107,24 +116,24 @@ test('当前值区分有效零、异常和缺测，不向平台查询无点号�
   t.after(() => rm(directory, { recursive: true, force: true }))
   const context = await loadMineDataContext({ ...config, staticDataDir: directory }, signal)
   await writeFile(join(directory, String(context.mine.spatialDataFile)), JSON.stringify({
-    水文监测点列表: ['zero', 'invalid', 'missing', 'unknown', ''].map(code => ({ 平台点号: code, 坐标: [1, 2] })),
+    水文监测点列表: ['zero', 'invalid', 'missing', 'unknown', 'stale', ''].map(code => ({ 平台点号: code, 坐标: [1, 2] })),
   }))
   const { mine } = context
-  const definitions = ['zero', 'invalid', 'missing'].map((code, offset) => ({
+  const definitions = ['zero', 'invalid', 'missing', 'stale'].map((code, offset) => ({
     Code: code, PointId: offset + 1, UnitId: mine.platformUnitId, SubSysId: mine.subSysId,
     ValueTypeId: 1, Unit: 'm',
   }))
   const sample = { ValueTime: job.start, Value: 0, DevStatusId: 110, ValueStatusId: 1, ValueValid: 1 }
   const snapshot = await queryMonitoring(context, { mode: 'current' }, async ({ action, params }) => {
     if (action === 'water-point-definitions') return definitions
-    assert.equal(params.pointIds, '1,2,3')
-    return [{ ...sample, PointId: 1 }, { ...sample, PointId: 2, DevStatusId: 0 }]
+    assert.equal(params.pointIds, '1,2,3,4')
+    return [{ ...sample, PointId: 1 }, { ...sample, PointId: 2, DevStatusId: 0 }, { ...sample, PointId: 4, ValueStatusName: '数据已过期' }]
   })
   assert.ok(!('unit' in snapshot))
   assert.deepEqual(Object.keys(snapshot).sort(), ['fetchedAt', 'job', 'readings'])
   assert.deepEqual(snapshot.readings[0], { code: 'zero', unit: 'm', time: job.start, status: '有效', value: 0 })
   assert.deepEqual(snapshot.readings.map(reading => [reading.code, reading.status, reading.value]), [
-    ['zero', '有效', 0], ['invalid', '无效', 0], ['missing', '无数据', null], ['unknown', '未找到测点', null],
+    ['zero', '有效', 0], ['invalid', '无效', 0], ['missing', '无数据', null], ['unknown', '未找到测点', null], ['stale', '数据已过期', 0],
   ])
 })
 

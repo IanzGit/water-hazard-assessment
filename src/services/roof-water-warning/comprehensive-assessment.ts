@@ -1,6 +1,7 @@
 import {
   MATRIX_SCORE_IDS, WARNING_NAMES, WATER_SOURCE_WEIGHTS_THOUSANDTHS,
-  type ScoreId, type Rule, type MonitoringComposite, type ComprehensiveAssessmentResult,
+  DISTANCE_THRESHOLDS, WATER_SOURCE_THRESHOLDS_THOUSANDTHS, matrixWarningGrade, monitoringCompositeForGrades,
+  type ScoreId, type Rule, type ComprehensiveAssessmentResult,
 } from '../../contracts.ts'
 
 type AssessmentInput = { grade: number | null; unavailableReason?: string | null }
@@ -8,26 +9,12 @@ type ComprehensiveAssessmentInputs = Record<ScoreId, AssessmentInput> & { inflow
 type RuleCheck = boolean | undefined
 
 export function distanceWarningGrade(distanceM: number): number {
-  return [120, 90, 60, 30].filter(limit => distanceM < limit).length
+  return DISTANCE_THRESHOLDS.filter(limit => distanceM < limit).length
 }
 
 const staticScore = (grade: number | null) => grade === null ? null : Math.max(1, grade - 1)
-export const waterSourceLevelOf = (scoreThousandths: number): number => 1 + [633, 1055, 1477].filter(q => scoreThousandths >= q).length
-export const matrixWarningGrade = (comprehensiveRiskScore: number): 1 | 3 | 4 => comprehensiveRiskScore <= 4 ? 1 : comprehensiveRiskScore <= 12 ? 3 : 4
-
-function assessMonitoringComposite(inputs: ComprehensiveAssessmentInputs): MonitoringComposite {
-  const grades = [inputs.C4.grade, inputs.inflow.grade]
-  const hasMissingGrade = grades.includes(null)
-  const orangeCount = grades.filter(grade => grade === 3).length
-  const yellowCount = grades.filter(grade => grade === 2).length
-  const isConfirmedRed = grades.includes(4) || orangeCount === 2
-  const minimumGrade = orangeCount || yellowCount === 2 ? 3 : yellowCount ? 2 : 0
-  return {
-    warningGrade: isConfirmedRed ? 4 : hasMissingGrade ? null : minimumGrade, // C4 与涌水增幅可确认的监测复合等级。
-    // 等级尚不能确定时，仅在已有观测足以判定橙色或黄色下限时给值。
-    minimumWarningGrade: !isConfirmedRed && hasMissingGrade && minimumGrade > 0 ? minimumGrade : null,
-  }
-}
+export const waterSourceLevelOf = (scoreThousandths: number): number => 1 + WATER_SOURCE_THRESHOLDS_THOUSANDTHS.filter(q => scoreThousandths >= q).length
+export { matrixWarningGrade } from '../../contracts.ts'
 
 const matches = (grade: number | null, condition: (grade: number) => boolean): RuleCheck =>
   grade === null ? undefined : condition(grade)
@@ -43,7 +30,7 @@ export function assessComprehensive(inputs: ComprehensiveAssessmentInputs): Comp
   const boreholeGrade = inputs.C4.grade
   const distanceWarningLevel = inputs.C5.grade
   const channelLevel = staticScore(inputs.C6.grade)
-  const { warningGrade: compositeWarningGrade, minimumWarningGrade: compositeMinimumGrade } = assessMonitoringComposite(inputs)
+  const { warningGrade: compositeWarningGrade, minimumWarningGrade: compositeMinimumGrade } = monitoringCompositeForGrades(inputs.C4.grade, inputs.inflow.grade)
 
   const isInflowRed = matches(inputs.inflow.grade, isRed)
   const isCompositeRed = matches(compositeWarningGrade, isRed)
