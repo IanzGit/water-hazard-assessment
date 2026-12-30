@@ -26,5 +26,3 @@ workfaces:
     protectionFactor: 7
     aquifer: 直罗组下段含水层
     spacingM: 4.93
-    richnessWeight: 0.4
-    channelWeight: 0.6

@@ -9,7 +9,6 @@ import { createRoofMapsStore } from '../src/host.ts'
 import { visibleViews } from '../src/client.ts'
 import { DAY_MS, formatPlatformCalendarTime, resolveAssessmentTime } from '../src/services/roof-water-warning/dynamic-assessment.ts'
 import { getCurrentTime, STATIC_DATA_SOURCE_DIR } from '../src/contracts.ts'
-import { ASSESSMENT_RULES_REVISION } from '../src/services/roof-water-warning/assessment-rules.ts'
 import type { RoofWarningArgs, RoofWarningToolResult } from '../src/contracts.ts'
 
 const workface = 'I040206'
@@ -89,8 +88,7 @@ test('工具只接受一个工作面和单时刻，旧参数以及模型传入�
 test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，跳过矩阵', async t => {
   const f = fixture()
   const result = await f.run(args,await configured(t))
-  assert.equal(result.assessment.sources.rulesRevision, ASSESSMENT_RULES_REVISION)
-  assert.ok(result.answer.includes(ASSESSMENT_RULES_REVISION))
+  assert.match(result.assessment.sources.configurationRevision ?? '', /^[a-f0-9]{64}$/)
   assert.equal(result.assessment.assessmentScope,'full')
   assert.ok(result.assessment.assessmentTime)
   assert.equal(result.assessment.assessmentStatus,'部分完成')
@@ -128,7 +126,7 @@ test('仅静态不接入平台，图件按应用、用户、会话校验，领�
   assert.equal(result.assessment.sources.hasMonitoringRequests, false)
   assert.match(result.answer,/\| 富水性 · 单位涌水量 \| 0\.159108 L\/\(s·m\) \| 5 级/)
   assert.match(result.answer,/\| 导水通道 · 保护层余量 \| -112\.3856 m \| 5 级/)
-  assert.match(result.answer,/\| 静态危险性指数 \| 5 \| 5 级/)
+  assert.match(result.answer,/\| 静态危险性 \| — \| 5 级/)
   assert.doesNotMatch(result.answer,/工作面总?面积|分区面积|占工作面比例|m²/)
   assert.doesNotMatch(result.answer,/工作面综合预警|综合预警依据/)
   for (const description of Object.values(result.assessment.staticAssessment!.descriptions)) {
@@ -352,8 +350,7 @@ test('动态交付六个数值，基线不足仅影响水位等级，缺一个�
 })
 
 test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急条件', async t => {
-  const settings = await configured(t,yaml => yaml
-    .replace('richnessWeight: 0.4','richnessWeight: 0.9').replace('channelWeight: 0.6','channelWeight: 0.1'))
+  const settings = await configured(t)
   const files = resolve(settings.mineCatalogFile,'../data')
   await cp(config.staticDataDir,files,{ recursive:true })
   const file = resolve(files, '红柳煤矿水害研判基础空间数据.json')
@@ -416,18 +413,20 @@ test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急�
   assert.equal(comprehensive.emergencyRuleId,null)
   assert.equal(comprehensive.warningGrade,3)
   assert.deepEqual(comprehensive.matrixResult, {
-    scores:{ C1:1, C3:1, C4:0, C5:4, C6:4 }, waterSourceIndex:.787, waterSourceLevel:2, comprehensiveRiskScore:8,
+    scores:{ C1:1, C3:2, C4:0, C5:4, C6:4 }, waterSourceIndex:.931, waterSourceLevel:2, comprehensiveRiskScore:8,
   })
   assert.ok(comprehensive.uncheckedRules.includes('R1'))
   assert.ok(result.answer.includes(comprehensive.description))
   for (const row of [
     '| C1 富水性 | 1 级 | 1 | S1 权重 0.067 |',
-    '| C3 静态危险性 | 1 级 | 1 | S1 权重 0.144 |',
+    '| C3 静态危险性 | 3 级 | 2 | S1 权重 0.144 |',
     '| C4 长观孔水位 | 无预警 | 0 | S1 权重 0.067 |',
     '| C5 积水区距离 | 红色预警（I级） | 4 | S1 权重 0.144 |',
     '| C6 导水通道 | 5 级 | 4 | 通道档位 |',
   ]) assert.ok(result.answer.includes(row),row)
   assert.match(result.answer,/橙色预警（II级） · 乘积矩阵/)
+  assert.ok(result.answer.includes(comprehensive.responseMeasures!.disposalMeasures))
+  assert.ok(result.answer.includes(comprehensive.responseMeasures!.fieldActions))
   assert.match(result.answer,/C1 富水性/)
   assert.match(result.answer,/C6 导水通道/)
   assert.match(result.answer,/S1 = 0\.067×C1 \+ 0\.144×C3 \+ 0\.067×C4 \+ 0\.144×C5/)
@@ -440,6 +439,7 @@ test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急�
   f.exec.callId = 'with-rain'
   const withRain = await f.run(args,{ ...settings,staticDataDir:files })
   assert.equal(withRain.assessment.dynamicAssessment?.rainfall3h.rainfallCondition,4)
+  assert.match(withRain.answer, /^\| 3 h 累计降雨量 \|[^|]+\|[^|]+\| 红色预警（I级） \|$/m)
   assert.deepEqual(withRain.assessment.comprehensiveAssessment,result.assessment.comprehensiveAssessment)
   includeDrainage = true
   f.exec.callId = 'with-drainage'

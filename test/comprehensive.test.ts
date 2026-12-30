@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { assessComprehensive } from '../src/services/roof-water-warning/comprehensive-assessment.ts'
-import {
-  MATRIX_SCORE_IDS, distanceWarningGrade, matrixWarningGrade, waterSourceFormula, waterSourceLevelOf,
-} from '../src/services/roof-water-warning/assessment-rules.ts'
+import { waterSourceFormula } from '../src/contracts.ts'
+import { COMPREHENSIVE_WARNING_MATRIX, MATRIX_SCORE_IDS, RESPONSE_MEASURES_BY_GRADE,
+  STATIC_HAZARD_MATRIX } from '../src/services/roof-water-warning/assessment-rules.ts'
 
 const grade = (grade?: number | null) => ({ grade: grade ?? null })
 const example = {
@@ -17,7 +17,7 @@ test('矩阵按四项水源权重计算，保留原编号、通道换算和分�
   assert.equal(result.method, 'matrix')
   assert.equal(result.emergencyRuleId, null)
   assert.deepEqual(Object.keys(result).sort(), [
-    'description', 'emergencyRuleId', 'matrixResult', 'method', 'missingIndicators', 'monitoringComposite', 'uncheckedRules', 'warningGrade',
+    'description', 'emergencyRuleId', 'matrixResult', 'method', 'missingIndicators', 'monitoringComposite', 'responseMeasures', 'uncheckedRules', 'warningGrade',
   ])
   const matrix = result.matrixResult
   assert.equal(waterSourceFormula(),'S1 = 0.067×C1 + 0.144×C3 + 0.067×C4 + 0.144×C5')
@@ -26,10 +26,7 @@ test('矩阵按四项水源权重计算，保留原编号、通道换算和分�
   })
   assert.equal(result.warningGrade,3)
   assert.match(result.description,/S1 为 0\.978，水源危险性等级为 2 级。结合导水通道等级 4 级，得到综合风险评分 8 分，.*综合预警等级为橙色预警（II级）/)
-  assert.deepEqual([632,633,634,1054,1055,1056,1476,1477,1478].map(waterSourceLevelOf), [1,2,2,2,3,3,3,4,4])
-  assert.deepEqual([1,4,5,8,9,12,13,16].map(matrixWarningGrade), [1,1,3,3,3,3,4,4])
-  assert.deepEqual([0,29.999,30,30.001,59.999,60,60.001,89.999,90,90.001,119.999,120,120.001].map(distanceWarningGrade),
-    [4,4,3,3,3,2,2,2,1,1,1,0,0])
+  assert.deepEqual(result.responseMeasures, RESPONSE_MEASURES_BY_GRADE[3])
 })
 
 test('保留 0 分，评分缺项不补零，矩阵输入齐全且紧急条件缺项仍交付', () => {
@@ -48,6 +45,7 @@ test('保留 0 分，评分缺项不补零，矩阵输入齐全且紧急条件�
     assert.equal(missing.warningGrade, null)
     assert.equal(missing.emergencyRuleId, null)
     assert.equal(missing.matrixResult, null)
+    assert.equal(missing.responseMeasures, null)
     assert.match(missing.description,/尚无充分依据确认紧急红色预警（I级）.*部分综合评分指标缺失.*综合预警等级无法确定/)
     assert.doesNotMatch(missing.description,/无预警|无风险|蓝色|S1 为/)
   }
@@ -112,7 +110,7 @@ test('穷举综合输入等级及缺项，核对重构前的判定和评分', ()
         for (const distance of warningGrades)
           for (const channel of staticGrades)
             for (const inflow of warningGrades) {
-              const { description, ...decision } = assessComprehensive({
+              const { description, responseMeasures, ...decision } = assessComprehensive({
                 C1: grade(richness), C3: grade(roof), C4: grade(level),
                 C5: grade(distance), C6: grade(channel), inflow: { grade: inflow, increasePercent: null },
               })
@@ -120,4 +118,36 @@ test('穷举综合输入等级及缺项，核对重构前的判定和评分', ()
             }
   // 98bc475，含分项缺失、复合下限、紧急规则 ID、矩阵明细及最终等级。
   assert.equal(outcomes.digest('hex'), '48eafc05f2f13b9b13b742b76986b8e7da95808c84115c2f017859844558f312')
+})
+
+test('固定综合矩阵 16 档逐项符合原乘积判据', () => {
+  for (let source = 1; source <= 4; source++) {
+    for (let channel = 1; channel <= 4; channel++) {
+      const product = source * channel
+      assert.equal(COMPREHENSIVE_WARNING_MATRIX[source - 1][channel - 1], product <= 4 ? 1 : product <= 12 ? 3 : 4)
+    }
+  }
+})
+
+test('四级预案保留原文，处置参考按最终综合等级匹配', () => {
+  assert.deepEqual(Object.values(RESPONSE_MEASURES_BY_GRADE).map(({ disposalMeasures, fieldActions }) => [disposalMeasures, fieldActions]), [
+    ['地测部门排查原因，加强监测。', '加强涌水观测频次，核实水仓水位与长观孔，检查疏放水效果，关注降雨及构造区'],
+    ['地测科排查，上报防治水副总，组织排除异常。', '主泵房工作泵全部投运，备泵待命，清挖水沟、核实水仓空仓率'],
+    ['矿总工程师组织责任科室对矿井水害险情会诊，制定方案，消除险情。', '启动备用泵转热备，采区临时水仓预抽，做好限产/停产撤人准备'],
+    ['停产撤人，启动应急预案。', '立即启动抗灾强排(2×1100 m³/h)，停止无关作业，停产撤人'],
+  ])
+  const lowInputs = { C1: grade(1), C3: grade(1), C4: grade(0), C5: grade(0), C6: grade(1), inflow: example.inflow }
+  const blue = assessComprehensive(lowInputs)
+  const red = assessComprehensive({ ...lowInputs, C3: grade(5) })
+  assert.deepEqual([blue.warningGrade, blue.responseMeasures], [1, RESPONSE_MEASURES_BY_GRADE[1]])
+  assert.deepEqual([red.warningGrade, red.responseMeasures], [4, RESPONSE_MEASURES_BY_GRADE[4]])
+})
+
+test('同一组代表等级允许 C3 的矩阵改动传递到最终预警', () => {
+  const inputs = { C1: grade(4), C4: grade(0), C5: grade(0), C6: grade(4), inflow: example.inflow }
+  // 原均一分区试算中，两项静态等级均为 4 时，C3 原等级为 4。
+  const previous = assessComprehensive({ ...inputs, C3: grade(4) })
+  const current = assessComprehensive({ ...inputs, C3: grade(STATIC_HAZARD_MATRIX[3][3]) })
+  assert.deepEqual([previous.matrixResult?.waterSourceIndex, previous.matrixResult?.comprehensiveRiskScore, previous.warningGrade], [.633, 6, 3])
+  assert.deepEqual([current.emergencyRuleId, current.warningGrade], ['R1', 4])
 })

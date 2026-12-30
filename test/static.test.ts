@@ -11,10 +11,9 @@ import {
 } from '../src/services/roof-water-warning/mine-data.ts'
 import {
   analyzeStaticWaterHazard, buildClippedGridCells, buildRichnessModel, interpolateCoalThicknessM,
-  measureWaterloggedDistance, pointToPolygonDistanceM, polygonDistanceM,
+  protectionMarginM, staticPartitionGrade, measureWaterloggedDistance, pointToPolygonDistanceM, polygonDistanceM,
   selectNearestBorehole, summarizeZone,
 } from '../src/services/roof-water-warning/static-assessment.ts'
-import { protectionMarginM, staticPartitionGrade } from '../src/services/roof-water-warning/assessment-rules.ts'
 import type { XY } from '../src/contracts.ts'
 
 const signal = new AbortController().signal
@@ -67,10 +66,6 @@ test('静态分级临界值、经验公式适用范围、裂采比取大及煤�
   for (const [index, boundary] of [15, 10, 5, 0].entries()) {
     assert.deepEqual([-1e-8, 0, 1e-8].map(offset => staticPartitionGrade('channel', boundary + offset)),
       [index + 2, index + 1, index + 1])
-  }
-  for (const [index, boundary] of [1.5, 2.5, 3.5, 4.5].entries()) {
-    assert.deepEqual([-1e-8, 0, 1e-8].map(offset => staticPartitionGrade('hazard', boundary + offset)),
-      [index + 1, index + 2, index + 2])
   }
   assert.equal(protectionMarginM(0.9, 19, 100, 7), undefined)
   assert.equal(protectionMarginM(10.1, 19, 100, 7), undefined)
@@ -142,15 +137,55 @@ test('红柳当前 JSON 复算，井田图与两张工作面图分别使用约�
   const { waterRichness, waterConductingChannel, staticHazard } = partitionResults
   assert.deepEqual(Object.keys(waterRichness).sort(), ['grade', 'specificCapacity', 'unavailableReason'])
   assert.deepEqual(Object.keys(waterConductingChannel).sort(), ['grade', 'protectionMarginM', 'unavailableReason'])
-  assert.deepEqual(Object.keys(staticHazard).sort(), ['grade', 'hazardIndex', 'unavailableReason'])
+  assert.deepEqual(Object.keys(staticHazard).sort(), ['grade', 'unavailableReason'])
   close(waterRichness.specificCapacity!, 0.1591084000667563)
   close(waterConductingChannel.protectionMarginM!, -112.38558056955634)
-  close(staticHazard.hazardIndex!, 5)
   assert.deepEqual([waterRichness.grade, waterConductingChannel.grade, staticHazard.grade], [5,5,5])
   assert.match(descriptions.waterRichness!, /I040206工作面.*疏放水前.*5级，划分为富水区。.*空间外推/)
   assert.ok(descriptions.waterConductingChannel?.includes(`与${mine.workfaces[face].aquifer}的潜在导通情况`))
   assert.match(descriptions.waterConductingChannel!, /I040206工作面.*5级（极强导通）.*模型试算.*完整工作面设计边界/)
-  assert.match(descriptions.staticHazard!, /I040206工作面.*顶板“三图”法.*5级，划分为危险区/)
+  assert.match(descriptions.staticHazard!, /顶板“三图”法.*I040206.*整体静态危险性为 5 级（危险区）/)
+})
+
+test('25 种代表等级与每个有效网格按危险性矩阵分区', async () => {
+  const expected = [[1,1,2,2,3], [1,2,2,3,3], [2,2,3,4,5], [2,3,4,5,5], [3,4,5,5,5]]
+  const spatial = await loadSpatialData()
+  const mineBoundary: XY[] = [[0,0],[40,0],[40,40],[0,40]]
+  const boundary: XY[] = [[5,5],[25,5],[25,25],[5,25]]
+  const thicknessSamples = [5, 14].map(eastingM => ({ advanceM: null, eastingM, thicknessM: 1 }))
+  for (const [row, capacity] of [0.06, 0.10, 0.12, 0.14, 0.17].entries()) {
+    const specificCapacityPoints = mineBoundary.map((xy, index) => ({
+      id: String(index), xy, specificCapacity: capacity + (index + 1) * 0.0002,
+    }))
+    for (const [column, margin] of [16, 12, 7, 2, -1].entries()) {
+      const settings = { ...mine, workfaces: { [face]: { ...mine.workfaces[face], spacingM: 37 + margin } } }
+      const result = await analyzeStaticWaterHazard(settings, face, {
+        ...spatial, face: { ...spatial.face!, boundary, thicknessSamples },
+        data: { ...spatial.data!, mineBoundary, specificCapacityPoints },
+      }, signal)
+      const { waterRichness, waterConductingChannel, staticHazard } = result.partitionResults
+      assert.deepEqual([waterRichness.grade, waterConductingChannel.grade, staticHazard.grade],
+        [row + 1, column + 1, expected[row][column]])
+      const hazardMap = result.mapData!.maps.find(map => map.kind === 'hazard')!
+      assert.deepEqual(hazardMap.grades, [expected[row][column], 0, expected[row][column], 0])
+    }
+  }
+
+  // 混合网格既有低等级也有危险区，工作面仍由分项代表等级确定。
+  const settings = { ...mine, workfaces: { [face]: { ...mine.workfaces[face], spacingM: 61 } } }
+  const mixed = await analyzeStaticWaterHazard(settings, face, {
+    ...spatial,
+    face: { ...spatial.face!, boundary, thicknessSamples: [
+      { advanceM: null, eastingM: 5, thicknessM: 1 },
+      { advanceM: null, eastingM: 25, thicknessM: 3 },
+    ] },
+    data: { ...spatial.data!, mineBoundary, specificCapacityPoints: mineBoundary.map((xy, index) => ({
+      id: String(index), xy, specificCapacity: 0.12 + (index + 1) * 0.0002,
+    })) },
+  }, signal)
+  const { waterRichness, waterConductingChannel, staticHazard } = mixed.partitionResults
+  assert.deepEqual([waterRichness.grade, waterConductingChannel.grade, staticHazard.grade], [3,3,3])
+  assert.deepEqual(mixed.mapData!.maps.find(map => map.kind === 'hazard')!.grades, [2,5,2,5])
 })
 
 test('专业描述随钻孔资料和保护对象配置变化', async () => {
@@ -171,7 +206,7 @@ test('专业描述随钻孔资料和保护对象配置变化', async () => {
   assert.deepEqual([waterRichness.grade, waterConductingChannel.grade, staticHazard.grade], [1,1,1])
   assert.match(descriptions.waterRichness!, /1级，划分为弱富水区/)
   assert.match(descriptions.waterConductingChannel!, /试算含水层.*1级（无导通）/)
-  assert.match(descriptions.staticHazard!, /1级，划分为相对安全区/)
+  assert.match(descriptions.staticHazard!, /整体静态危险性为 1 级（相对安全区）/)
 })
 
 test('坏孔或坏煤厚仅阻断依赖分项，取消信号向上传递', async t => {
@@ -188,6 +223,8 @@ test('坏孔或坏煤厚仅阻断依赖分项，取消信号向上传递', async
   assert.match(first.partitionResults.waterRichness.unavailableReason!, /单位涌水量无效/)
   assert.equal(first.descriptions.waterRichness, null)
   assert.equal(first.descriptions.staticHazard, null)
+  assert.match(first.partitionResults.staticHazard.unavailableReason!, /富水性代表等级缺项.*单位涌水量无效/)
+  assert.ok(!first.mapData?.maps.some(map => map.kind === 'hazard'))
   assert.match(first.descriptions.waterConductingChannel!, /5级（极强导通）/)
   const withCoalIssue = JSON.parse(original)
   const thickness = withCoalIssue.工作面列表.find((row: { 工作面编号: string }) => row.工作面编号 === face).煤厚样点列表
@@ -198,6 +235,8 @@ test('坏孔或坏煤厚仅阻断依赖分项，取消信号向上传递', async
   assert.match(second.partitionResults.waterConductingChannel.unavailableReason!, /煤厚无效/)
   assert.equal(second.descriptions.waterConductingChannel, null)
   assert.equal(second.descriptions.staticHazard, null)
+  assert.match(second.partitionResults.staticHazard.unavailableReason!, /导水通道代表等级缺项.*煤厚无效/)
+  assert.ok(!second.mapData?.maps.some(map => map.kind === 'hazard'))
   for (const sample of thickness) sample.煤厚 = 0.5
   await writeFile(file, JSON.stringify(withCoalIssue))
   const noValidCells = await run()

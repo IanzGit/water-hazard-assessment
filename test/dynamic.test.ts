@@ -3,12 +3,8 @@ import { test } from 'node:test'
 import { loadMineConfig } from '../src/services/roof-water-warning/mine-data.ts'
 import {
   analyzeDynamicWarnings, DAY_MS as day, HOUR_MS as hour, formatPlatformCalendarTime as stamp,
-  parseMonitoringRows, resolveAssessmentTime, type MonitoringApiRow, type ReadMonitoringRows,
+  boreholeWarningGrade, parseMonitoringRows, resolveAssessmentTime, type MonitoringApiRow, type ReadMonitoringRows,
 } from '../src/services/roof-water-warning/dynamic-assessment.ts'
-
-import {
-  RAINFALL_RULE, boreholeWarningGrade, drainageWarningGrade, inflowWarningGrade, rainfallConditionGrade,
-} from '../src/services/roof-water-warning/assessment-rules.ts'
 
 const time = Date.UTC(2025, 5, 15, 14, 35)
 const signal = new AbortController().signal
@@ -80,7 +76,7 @@ test('分钟网格相对 T 布置，沿用分钟开始前最后有效读数，�
     assert.ok(Math.abs(item.cumulativeRainfallMm! - 0.9) < 1e-12)
     assert.equal(item.rainfallCondition,0)
     assert.ok(item.description?.includes(`至 ${stamp(t)}期间`))
-    assert.match(item.description!,/累计降雨量为 0\.9 mm，未达到.*有效记录 2 条/)
+    assert.match(item.description!,/累计降雨量为 0\.9 mm。窗口内有效记录 2 条/)
     assert.ok(item.description?.includes(`${initial.ValueTime} 采集的雨强 0 mm/min`))
     assert.ok(item.description?.includes(`${stamp(t-minute)} 采集的实时雨强 0.2 mm/min`))
   }
@@ -99,9 +95,9 @@ test('窗口独立取起点基准，保持状态按时间计算，达到 50 或 
   assert.equal(items[2].description,null)
   const red = await rain(history([reading(1,time-12*hour,0), reading(1,time-150*minute,0.7), reading(1,time-50*minute,0.6)]))
   assert.deepEqual(red.map(i => [i.cumulativeRainfallMm,i.rainfallCondition]),[[100,4],[100,2],[100,1]])
-  for (const [index, [hours, name]] of ([[3, '红色'], [6, '黄色'], [12, '蓝色']] as const).entries()) {
+  for (const [index, hours] of [3, 6, 12].entries()) {
     assert.ok(red[index].description?.includes(`${stamp(time-hours*hour)} 至 ${stamp(time)}`))
-    assert.ok(red[index].description?.includes(`近${hours}小时累计降雨量为 100 mm，已达到${name}雨量条件`))
+    assert.ok(red[index].description?.includes(`近${hours}小时累计降雨量为 100 mm。`))
   }
 })
 
@@ -338,18 +334,27 @@ test('只读取选定孔，保留早于基线的参考读数，不跨未查全�
   assert.match(details(truncated.boreholeWaterLevel),/数据不完整/)
 })
 
-test('每个动态累计量和增幅分界上下及等号归属', () => {
-  const { rainfall3h, rainfall6h, rainfall12h } = RAINFALL_RULE.windows
-  for (const [window, boundary, lowerGrade, higherGrade] of [
-    [rainfall3h, 50, 0, 3], [rainfall3h, 100, 3, 4], [rainfall6h, 50, 0, 2], [rainfall12h, 50, 0, 1],
+test('每个动态累计量和增幅分界上下及等号归属', async () => {
+  for (const [field, boundary, lowerGrade, higherGrade] of [
+    ['rainfall3h', 50, 0, 3], ['rainfall3h', 100, 3, 4], ['rainfall6h', 50, 0, 2], ['rainfall12h', 50, 0, 1],
   ] as const) {
-    assert.deepEqual([-1e-6, 0, 1e-6].map(offset => rainfallConditionGrade(window, boundary + offset)),
-      [lowerGrade, higherGrade, higherGrade])
+    for (const offset of [-1e-6, 0, 1e-6]) {
+      const rows = [reading(1, time - 12 * hour, 0), reading(1, time - minute, boundary + offset)]
+      assert.equal((await run(rows))[field].rainfallCondition, offset < 0 ? lowerGrade : higherGrade)
+    }
   }
+  const end = Math.floor(time / hour) * hour
   for (const [index, boundary] of [30, 50, 80, 100].entries()) {
-    assert.deepEqual([-1e-6, 0, 1e-6].map(offset => inflowWarningGrade(boundary + offset)), [index, index+1, index+1])
+    for (const offset of [-1e-6, 0, 1e-6]) {
+      const rows = rowsOf(192, i => ({
+        PointId: 2, StaTime: stamp(end - (192 - i) * hour), AvgValue: i < 168 ? 100 : 100 + boundary + offset, StatusId: 1,
+      }))
+      assert.equal((await run(rows)).inflow.warningGrade, offset < 0 ? index : index + 1)
+    }
   }
   for (const [index, boundary] of [22584, 47186, 71788, 96390].entries()) {
-    assert.deepEqual([-1e-6, 0, 1e-6].map(offset => drainageWarningGrade(boundary + offset)), [index, index+1, index+1])
+    for (const offset of [-1e-6, 0, 1e-6]) {
+      assert.equal((await run([reading(3, time, boundary + offset)])).drainage.warningGrade, offset < 0 ? index : index + 1)
+    }
   }
 })

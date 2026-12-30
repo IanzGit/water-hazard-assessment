@@ -1,4 +1,3 @@
-import { ASSESSMENT_RULES_REVISION } from './assessment-rules.ts'
 import { getCurrentTime } from '../../contracts.ts'
 import type {
   DynamicAssessmentResult, MonitoringSource, RoofMapsDto, RoofWarningArgs, RoofWaterAssessmentResult,
@@ -93,7 +92,7 @@ export async function analyzeRoofWaterWarning(
   const completedIndicators = [
     partitions?.waterRichness.specificCapacity,
     partitions?.waterConductingChannel.protectionMarginM,
-    partitions?.staticHazard.hazardIndex,
+    partitions?.staticHazard.grade,
     dynamicAssessment?.rainfall3h.cumulativeRainfallMm,
     dynamicAssessment?.rainfall6h.cumulativeRainfallMm,
     dynamicAssessment?.rainfall12h.cumulativeRainfallMm,
@@ -122,7 +121,6 @@ export async function analyzeRoofWaterWarning(
       comprehensiveAssessment, // 完整评估的综合结论及判定依据，分项成果由各自字段交付。
       sources: {
         configurationRevision: mineContext?.mine.revision ?? null, // 矿井配置版本，用于报告溯源。
-        rulesRevision: ASSESSMENT_RULES_REVISION, // 本次生效的专业规则版本。
         spatialFiles, // 实际读取的空间资料及内容哈希。
         hasMonitoringRequests, // 是否发起过监测请求，撤权时只保留此事实。
         monitoringSources, // 监测请求来源，供交付及快照读取时复核地质权限。

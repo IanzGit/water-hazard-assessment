@@ -1,7 +1,7 @@
 import {
   ASSESSMENT_SCORE_NAMES, BOREHOLE_WATER_LEVEL_RULE, DRAINAGE_WARNING_RULE, INFLOW_WARNING_RULE, MATRIX_SCORE_IDS,
-  RAINFALL_RULE, STATIC_PARTITION_RULES, WATER_SOURCE_RULE, rainfallConditionName, staticPartitionName, warningGradeName,
-  type EMERGENCY_RULES, type matrixWarningGrade,
+  RAINFALL_RULE, STATIC_PARTITION_RULES, WARNING_LEVELS, WATER_SOURCE_RULE,
+  type COMPREHENSIVE_WARNING_MATRIX, type EMERGENCY_RULES,
 } from './services/roof-water-warning/assessment-rules.ts'
 
 export const WORKFACE_CODE_PATTERN = /^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$/
@@ -85,7 +85,6 @@ export type AssessmentPageSnapshot = Omit<AssessmentSnapshot, 'assessment'> & {
   assessment: Omit<RoofWaterAssessmentResult, 'sources'> & {
     sources: {
       configurationRevision: string | null
-      rulesRevision?: string | null
       spatialFileNames: string[]
       hasMonitoringRequests: boolean
       monitoringSystem?: MonitoringSource['system'] | null
@@ -142,12 +141,11 @@ export type StaticAssessmentResult = {
     fractureMiningRatio: number | null
     protectionFactor: number | null
     spacingM: number | null
-    hazardWeights: { richness: number; channel: number } | null
   }
   partitionResults: {
     waterRichness: StaticPartition & { specificCapacity: number | null }
     waterConductingChannel: StaticPartition & { protectionMarginM: number | null }
-    staticHazard: StaticPartition & { hazardIndex: number | null }
+    staticHazard: StaticPartition
   }
   descriptions: {
     waterRichness: string | null
@@ -213,7 +211,8 @@ export type MonitoringComposite = {
 }
 export type ComprehensiveAssessmentResult = {
   method: 'emergency' | 'matrix' | 'unavailable'
-  warningGrade: ReturnType<typeof matrixWarningGrade> | (typeof EMERGENCY_RULES)[Rule]['warningGrade'] | null
+  warningGrade: (typeof COMPREHENSIVE_WARNING_MATRIX)[number][number] | (typeof EMERGENCY_RULES)[Rule]['warningGrade'] | null
+  responseMeasures: { disposalMeasures: string; fieldActions: string } | null
   monitoringComposite: MonitoringComposite
   emergencyRuleId: Rule | null
   matrixResult: {
@@ -252,7 +251,6 @@ export type RoofWaterAssessmentResult = {
   comprehensiveAssessment: ComprehensiveAssessmentResult | null
   sources: {
     configurationRevision: string | null
-    rulesRevision?: string // 新结果写入，早期保存的结果可能没有此字段。
     spatialFiles: SpatialFileSource[]
     hasMonitoringRequests: boolean
     monitoringSources: MonitoringSource | null
@@ -267,16 +265,12 @@ export function formatAssessmentValue(value: number | null, unit: string, decima
 }
 
 export function formatWarningGrade(grade: number | null) {
-  return grade === null ? ASSESSMENT_MISSING_VALUE : warningGradeName(grade)
-}
-
-export function formatRainfallCondition(condition: number | null) {
-  return condition === null ? ASSESSMENT_MISSING_VALUE : rainfallConditionName(condition)
+  return grade === null ? ASSESSMENT_MISSING_VALUE : (Object.values(WARNING_LEVELS).find(level => level.grade === grade)?.name ?? ASSESSMENT_MISSING_VALUE)
 }
 
 export function formatMonitoringComposite({ warningGrade, minimumWarningGrade }: MonitoringComposite) {
   if (warningGrade !== null) return formatWarningGrade(warningGrade)
-  return minimumWarningGrade === null ? '等级未确定' : '等级未确定，至少为' + warningGradeName(minimumWarningGrade)
+  return minimumWarningGrade === null ? '等级未确定' : '等级未确定，至少为' + formatWarningGrade(minimumWarningGrade)
 }
 
 export function staticAssessmentRows(assessment: StaticAssessmentResult) {
@@ -286,14 +280,14 @@ export function staticAssessmentRows(assessment: StaticAssessmentResult) {
       decimals: 6, partition: waterRichness, description: descriptions.waterRichness },
     { kind: 'channel' as const, value: waterConductingChannel.protectionMarginM,
       decimals: 4, partition: waterConductingChannel, description: descriptions.waterConductingChannel },
-    { kind: 'hazard' as const, value: staticHazard.hazardIndex,
-      decimals: 4, partition: staticHazard, description: descriptions.staticHazard },
+    { kind: 'hazard' as const, value: null,
+      decimals: 0, partition: staticHazard, description: descriptions.staticHazard },
   ]
   return rows.map(({ kind, value, decimals, partition, description }) => ({
-    title: kind === 'hazard' ? STATIC_PARTITION_RULES.hazard.metric :
+    title: kind === 'hazard' ? STATIC_PARTITION_RULES.hazard.name :
       `${STATIC_PARTITION_RULES[kind].name} · ${STATIC_PARTITION_RULES[kind].metric}`,
-    valueText: formatAssessmentValue(value, STATIC_PARTITION_RULES[kind].unit, decimals),
-    gradeText: partition.grade === null ? ASSESSMENT_MISSING_VALUE : `${partition.grade} 级 · ${staticPartitionName(kind, partition.grade)}`,
+    valueText: kind === 'hazard' ? ASSESSMENT_MISSING_VALUE : formatAssessmentValue(value, STATIC_PARTITION_RULES[kind].unit, decimals),
+    gradeText: partition.grade === null ? ASSESSMENT_MISSING_VALUE : `${partition.grade} 级 · ${STATIC_PARTITION_RULES[kind].levels[partition.grade - 1].name}`,
     description,
     unavailableReason: partition.unavailableReason,
   }))
@@ -305,7 +299,7 @@ export function dynamicAssessmentRows(assessment: DynamicAssessmentResult) {
     const reading = assessment[field]
     return {
       title: `${RAINFALL_RULE.windows[field].hours} h 累计降雨量`, reading,
-      value: reading.cumulativeRainfallMm, unit: RAINFALL_RULE.unit, gradeText: formatRainfallCondition(reading.rainfallCondition),
+      value: reading.cumulativeRainfallMm, unit: RAINFALL_RULE.unit, gradeText: formatWarningGrade(reading.rainfallCondition),
     }
   })
   const rows = [
@@ -329,11 +323,16 @@ export function dynamicAssessmentRows(assessment: DynamicAssessmentResult) {
   }))
 }
 
+export function waterSourceFormula() {
+  const { index, scale, weightsThousandths } = WATER_SOURCE_RULE
+  return index + ' = ' + Object.entries(weightsThousandths)
+    .map(([id, weight]) => `${(weight / scale).toFixed(3)}×${id}`).join(' + ')
+}
+
 export function matrixScoreRows(
   { staticAssessment, dynamicAssessment, waterloggedAreaAssessment }:
     Pick<RoofWaterAssessmentResult, 'staticAssessment' | 'dynamicAssessment' | 'waterloggedAreaAssessment'>,
   scores: Record<ScoreId, number>,
-  matchingRules = true,
 ) {
   const partitions = staticAssessment?.partitionResults
   const originalGrades = {
@@ -348,10 +347,10 @@ export function matrixScoreRows(
     return {
       id,
       title: `${id} ${ASSESSMENT_SCORE_NAMES[id]}`,
-      gradeText: matchingRules && (id === 'C4' || id === 'C5') ? formatWarningGrade(grade) :
+      gradeText: id === 'C4' || id === 'C5' ? formatWarningGrade(grade) :
         grade === null ? ASSESSMENT_MISSING_VALUE : `${grade} 级`,
       score: scores[id],
-      role: id === 'C6' ? '通道档位' : !matchingRules ? 'S1' : `S1 权重 ${(WATER_SOURCE_RULE.weightsThousandths[id] / WATER_SOURCE_RULE.scale).toFixed(WATER_SOURCE_RULE.decimals)}`,
+      role: id === 'C6' ? '通道档位' : `S1 权重 ${(WATER_SOURCE_RULE.weightsThousandths[id] / WATER_SOURCE_RULE.scale).toFixed(3)}`,
     }
   })
 }

@@ -1,31 +1,27 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises'
-import { ROOF_MAPS_VERSION, type XY, type Bounds, type GridLayout, type StaticMapKind,
+import { ROOF_MAPS_VERSION, formatWarningGrade, type XY, type Bounds, type GridLayout, type StaticMapKind,
   type RoofMapDto, type RoofMapsDto, type StaticAssessmentResult, type BoreholeSelection,
   type WaterloggedAreaAssessment } from '../../contracts.ts'
 import { asRecord, validateUniqueValues,
   calculatePolygonAreaM2, cross, isInsidePolygon, segmentsIntersect, isPointInPolygonOrOnBoundary,
   spatialIssue, type MineConfig, type AssessmentSpatialData } from './mine-data.ts'
-import {
-  STATIC_PARTITION_RULES, WATERLOGGED_DISTANCE_RULE, distanceWarningGrade, fractureHeightApplicability,
-  protectionMarginM, staticHazardIndex, staticPartitionGrade, staticPartitionName, validStaticHazardWeights, warningGradeName,
-} from './assessment-rules.ts'
+import { FRACTURE_HEIGHT_RULE, STATIC_HAZARD_MATRIX, STATIC_PARTITION_RULES, WATERLOGGED_DISTANCE_RULE } from './assessment-rules.ts'
 
 type SpecificCapacityPoint = { eastingM: number; northingM: number; specificCapacity: number }
 type ThicknessSample = { eastingM: number; thicknessM: number }
+type GradedCell = { index: number; grade: number }
 type ZoneValue = { index: number; areaM2: number; value: number }
+type StaticIndicatorKind = 'richness' | 'channel'
 
 export async function analyzeStaticWaterHazard(
   mine: MineConfig, workface: string, spatial: AssessmentSpatialData, signal: AbortSignal,
 ): Promise<StaticAssessmentResult & { mapData: RoofMapsDto | null }> {
   const registeredWorkface = mine.workfaces[workface]
-  const { fractureMiningRatio, protectionFactor, spacingM, aquifer, richnessWeight, channelWeight } = registeredWorkface
+  const { fractureMiningRatio, protectionFactor, spacingM, aquifer } = registeredWorkface
   const { data, face, boundaryIssue } = spatial
-  const hasValidHazardWeights = typeof richnessWeight === 'number' && typeof channelWeight === 'number' &&
-    validStaticHazardWeights(richnessWeight, channelWeight)
-
-  const richnessCells: ZoneValue[] = []
-  const channelCells: ZoneValue[] = []
-  const hazardCells: ZoneValue[] = []
+  const richnessCells: (ZoneValue & GradedCell)[] = []
+  const channelCells: (ZoneValue & GradedCell)[] = []
+  const hazardCells: GradedCell[] = []
   let richnessGrid: GridLayout | null = null
   let workfaceGrid: GridLayout | null = null
   let coveredEastings: [number, number] | null = null
@@ -33,7 +29,6 @@ export async function analyzeStaticWaterHazard(
   let predictSpecificCapacity: ReturnType<typeof buildRichnessModel> | undefined
   let richnessIssue = boundaryIssue
   let channelIssue = boundaryIssue
-  let hazardIssue = boundaryIssue
 
   if (data && face && boundaryIssue === null) {
     const { mineBoundary } = data
@@ -56,6 +51,7 @@ export async function analyzeStaticWaterHazard(
         const specificCapacity = predictSpecificCapacity(cell.calculationPoint)
         if (specificCapacity !== undefined) richnessCells.push({
           index: cell.index, areaM2: workfaceAreaByCellM2.get(cell.index) ?? 0, value: specificCapacity,
+          grade: staticPartitionGrade('richness', specificCapacity),
         })
       }
     } catch (error) {
@@ -88,16 +84,15 @@ export async function analyzeStaticWaterHazard(
         if (coalThicknessM === undefined) continue
         const marginM = protectionMarginM(coalThicknessM, fractureMiningRatio, spacingM, protectionFactor)
         if (marginM === undefined || !Number.isFinite(marginM)) continue
-        channelCells.push({ index, areaM2, value: marginM })
-        if (!predictSpecificCapacity || !hasValidHazardWeights) continue
-        const specificCapacity = predictSpecificCapacity(calculationPoint)
-        if (specificCapacity !== undefined) hazardCells.push({ index, areaM2,
-          value: staticHazardIndex(staticPartitionGrade('richness', specificCapacity), staticPartitionGrade('channel', marginM), richnessWeight, channelWeight) })
+        const channelGrade = staticPartitionGrade('channel', marginM)
+        channelCells.push({ index, areaM2, value: marginM, grade: channelGrade })
+        const specificCapacity = predictSpecificCapacity?.(calculationPoint)
+        if (specificCapacity === undefined) continue
+        const richnessGrade = staticPartitionGrade('richness', specificCapacity)
+        hazardCells.push({ index, grade: STATIC_HAZARD_MATRIX[richnessGrade - 1][channelGrade - 1] })
       }
-      hazardIssue = !predictSpecificCapacity ? '缺少可用的富水性模型' : !hasValidHazardWeights ? '静态危险性权重无效' : null
     } catch (error) {
       channelIssue = spatialIssue(error, signal)
-      hazardIssue = '缺少可用的导水通道等级'
       channelCells.length = 0
       hazardCells.length = 0
     }
@@ -107,23 +102,30 @@ export async function analyzeStaticWaterHazard(
   const richnessGrade = richnessSummary.grade
   const richnessDescription = richnessGrade === null ? null
     : `基于${workface}工作面开采前的钻孔单位涌水量资料（疏放水前），绘制矿井富水性分区图并标定工作面位置。` +
-      `经分析，该工作面整体富水性为${richnessGrade}级，划分为${staticPartitionName('richness', richnessGrade)}。` +
-      STATIC_PARTITION_RULES.richness.extrapolationNote
+      `经分析，该工作面整体富水性为${richnessGrade}级，划分为${STATIC_PARTITION_RULES.richness.levels[richnessGrade - 1].name}。` +
+      '钻孔控制范围外的预测属于空间外推。'
 
   const channelSummary = summarizeZone('channel', channelCells, channelIssue)
   const channelGrade = channelSummary.grade
   const channelDescription = channelGrade === null ? null
     : `根据${workface}工作面回采方向各位置的煤厚及水文地质资料，计算导水裂隙带发育高度和保护层余量，` +
       `分析导水裂隙带与${aquifer}的潜在导通情况，绘制导水通道分区图。` +
-      `经分析，该工作面导水通道代表等级为${channelGrade}级（${staticPartitionName('channel', channelGrade)}）。` +
-      '本次模型试算以完整工作面设计边界为范围，' + fractureHeightApplicability()
+      `经分析，该工作面导水通道代表等级为${channelGrade}级（${STATIC_PARTITION_RULES.channel.levels[channelGrade - 1].name}）。` +
+      '本次模型试算以完整工作面设计边界为范围，' +
+      `导水裂隙带高度公式适用于 ${FRACTURE_HEIGHT_RULE.minMiningHeightMInclusive}～${FRACTURE_HEIGHT_RULE.maxMiningHeightMInclusive} m 采高。`
 
-  const hazardSummary = summarizeZone('hazard', hazardCells, hazardIssue)
-  const hazardGrade = hazardSummary.grade
+  const hazardGrade = richnessGrade === null || channelGrade === null ? null
+    : STATIC_HAZARD_MATRIX[richnessGrade - 1][channelGrade - 1]
+  const hazardIssue = hazardGrade === null ? [
+    richnessSummary.unavailableReason && `富水性代表等级缺项（${richnessSummary.unavailableReason}）`,
+    channelSummary.unavailableReason && `导水通道代表等级缺项（${channelSummary.unavailableReason}）`,
+  ].filter(Boolean).join('，') : null
   const hazardDescription = hazardGrade === null ? null
-    : `面向${workface}工作面开采前及开采过程的顶板水害研判，以顶板“三图”法为理论基础，` +
-      '叠加富水性分区和导水裂隙带分区成果，形成静态危险性分区图。' +
-      `标定工作面位置后，判定该工作面整体静态危险性为${hazardGrade}级，划分为${staticPartitionName('hazard', hazardGrade)}。`
+    : `基于顶板“三图”法，按危险性评价矩阵叠加富水性分区与导水通道分区。用 ${workface} 工作面的富水性代表等级 ${richnessGrade} 级与导水通道代表等级 ${channelGrade} 级查表，` +
+      `判定整体静态危险性为 ${hazardGrade} 级（${STATIC_PARTITION_RULES.hazard.levels[hazardGrade - 1].name}）。` +
+      (hazardCells.length
+        ? '局部危险性图在同一网格位置查表，仅对两项等级均有效的位置着色，请结合图件查看局部高等级和未分级区域。'
+        : '本次没有同时取得两项有效等级的网格，未形成局部危险性分区图。')
 
   const richnessMap = drawPartition('richness', richnessCells, richnessGrid, null)
   const channelMap = drawPartition('channel', channelCells, workfaceGrid, coveredEastings)
@@ -144,7 +146,6 @@ export async function analyzeStaticWaterHazard(
       fractureMiningRatio: positive(fractureMiningRatio) ? fractureMiningRatio : null,
       protectionFactor: positive(protectionFactor) ? protectionFactor : null,
       spacingM: typeof spacingM === 'number' && Number.isFinite(spacingM) && spacingM >= 0 ? spacingM : null,
-      hazardWeights: hasValidHazardWeights ? { richness: richnessWeight, channel: channelWeight } : null,
     },
     partitionResults: {
       waterRichness: {
@@ -157,11 +158,7 @@ export async function analyzeStaticWaterHazard(
         grade: channelSummary.grade, // 导水通道代表等级，作为综合评估的 C6。
         unavailableReason: channelSummary.unavailableReason, // 煤厚、保护参数或计算范围等缺项原因。
       },
-      staticHazard: {
-        hazardIndex: hazardSummary.areaWeightedMean, // 同点富水性与导水通道加权所得指数的面积加权代表值。
-        grade: hazardSummary.grade, // 静态危险性代表等级，作为综合评估的 C3。
-        unavailableReason: hazardSummary.unavailableReason, // 静态危险性所需分项或权重的缺项原因。
-      },
+      staticHazard: { grade: hazardGrade, unavailableReason: hazardIssue },
     },
     descriptions: {
       waterRichness: richnessDescription, // 工作面整体富水性分区结论及空间外推说明。
@@ -172,10 +169,10 @@ export async function analyzeStaticWaterHazard(
   }
 }
 
-function drawPartition(kind: StaticMapKind, cells: ZoneValue[], grid: GridLayout | null, coveredEastings: [number, number] | null): RoofMapDto | null {
+function drawPartition(kind: StaticMapKind, cells: GradedCell[], grid: GridLayout | null, coveredEastings: [number, number] | null): RoofMapDto | null {
   if (!grid || !cells.length) return null // 缺少网格或分区值，无法交付本图。
   const grades = new Array<number>(grid.rows * grid.columns).fill(0)
-  for (const { index, value } of cells) grades[index] = staticPartitionGrade(kind, value)
+  for (const { index, grade } of cells) grades[index] = grade
   const { name, levels } = STATIC_PARTITION_RULES[kind]
   return {
     kind, // 分区类型，供前端选择绘制范围。
@@ -240,12 +237,13 @@ export function measureWaterloggedDistance(spatial: AssessmentSpatialData): Wate
       unavailableReason = '无法计算有效的积水区距离'
     }
   }
-  const warningGrade = distanceM === null ? null : distanceWarningGrade(distanceM)
+  const warningGrade = distanceM === null ? null : WATERLOGGED_DISTANCE_RULE.levels.findLast(level =>
+    !('maxExclusive' in level) || distanceM < level.maxExclusive)!.grade
   const description = distanceM === null || warningGrade === null ? null
     : `根据工作面完整设计范围与积水区的空间位置关系，确定最近积水区为${areaId}，` +
       `最短平面距离为 ${distanceM.toFixed(2)} ${WATERLOGGED_DISTANCE_RULE.unit}${distanceM === 0 ? '（接触或重叠）' : ''}。` +
-      (warningGrade === 0 ? `依据积水区距离预警判据，当前距离未达到预警阈值，判定为${warningGradeName(warningGrade)}。`
-        : `依据积水区距离预警判据，该分项达到${warningGradeName(warningGrade)}条件。`)
+      (warningGrade === 0 ? `依据积水区距离预警判据，当前距离未达到预警阈值，判定为${formatWarningGrade(warningGrade)}。`
+        : `依据积水区距离预警判据，该分项达到${formatWarningGrade(warningGrade)}条件。`)
   return {
     areaId, // 最近积水区的登记编号，供报告定位。
     distanceM, // 两区域之间的平面最短距离（m），相交时为 0。
@@ -255,7 +253,7 @@ export function measureWaterloggedDistance(spatial: AssessmentSpatialData): Wate
   }
 }
 
-export function summarizeZone(kind: StaticMapKind, cells: ZoneValue[], issue: string | null = null): {
+export function summarizeZone(kind: StaticIndicatorKind, cells: ZoneValue[], issue: string | null = null): {
   areaWeightedMean: number | null; grade: number | null; unavailableReason: string | null
 } {
   let covered = 0
@@ -271,6 +269,20 @@ export function summarizeZone(kind: StaticMapKind, cells: ZoneValue[], issue: st
     grade: hasValidArea ? staticPartitionGrade(kind, mean) : null, // 用代表值重新判级。
     unavailableReason: hasValidArea ? null : issue ?? '工作面内无有效计算面积', // 无法形成有效分区时的具体原因。
   }
+}
+
+export function staticPartitionGrade(kind: StaticIndicatorKind, value: number) {
+  return kind === 'channel'
+    ? STATIC_PARTITION_RULES.channel.levels.findLast(level => !('maxExclusive' in level) || value < level.maxExclusive)!.grade
+    : STATIC_PARTITION_RULES.richness.levels.findLast(level => !('minInclusive' in level) || value >= level.minInclusive)!.grade
+}
+
+export function protectionMarginM(heightM: number, fractureMiningRatio: number, spacingM: number, protectionFactor: number) {
+  const { minMiningHeightMInclusive, maxMiningHeightMInclusive, linearFromHeightM, empiricalMultiplier, empiricalOffsetM } = FRACTURE_HEIGHT_RULE
+  if (heightM < minMiningHeightMInclusive || heightM > maxMiningHeightMInclusive) return undefined
+  const empiricalHeightM = empiricalMultiplier * (heightM < linearFromHeightM ? Math.sqrt(heightM) : heightM) + empiricalOffsetM
+  const fractureHeightM = Math.max(empiricalHeightM, fractureMiningRatio * heightM)
+  return spacingM - fractureHeightM - protectionFactor * heightM
 }
 
 function positive(value: unknown): value is number {
