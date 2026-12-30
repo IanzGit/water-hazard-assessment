@@ -15,7 +15,7 @@ import {
   formatPlatformCalendarTime as stamp,
   resolveAssessmentTime,
 } from '../../src/services/roof-water-warning/dynamic-assessment.ts'
-import { GEOLOGY_TOOL_NAME, ROOF_MAPS_VERSION, WORKSPACE_ROUTE, formatWarningGrade } from '../../src/contracts.ts'
+import { DEPLOYED_STATIC_DATA_DIR, GEOLOGY_TOOL_NAME, ROOF_MAPS_VERSION, WORKSPACE_ROUTE, formatWarningGrade } from '../../src/contracts.ts'
 
 import {
   DRAINAGE_WARNING_RULE, WARNING_LEVELS,
@@ -276,6 +276,16 @@ try {
     rows.map(row => [...row.cells].map(cell => cell.textContent)))
   const assessmentTables = container => container.locator('.gradeTable tbody tr').evaluateAll(rows =>
     rows.map(row => [...row.cells].map(cell => cell.textContent.trim().replace(/›$/, ''))))
+  const overviewMeasures = () => overview.locator('.responseColumns dd').allTextContents()
+  const reportMeasures = container => container.locator(':scope > h3:last-of-type + p').innerText()
+  async function checkReportBody(container, measures) {
+    assert.deepEqual(await container.locator(':scope > h3').allTextContents(), ['一、综合预警', '二、静态评估', '三、动态评估', '四、处置措施'])
+    assert.match(await container.locator('.reportMeta').innerText(), /模型研判$/)
+    assert.equal(await reportMeasures(container), measures)
+    assert.equal(await container.locator('.responseColumns').count(), 0)
+    assert.doesNotMatch(await container.innerText(), /数据来源|矿井配置版本|长观孔水位标高为.*矿井涌水量为|确定最近积水区为|富水性按井田分区/)
+    assert.doesNotMatch(await container.textContent(), /钻孔控制范围外的预测属于空间外推|代表单位涌水量|代表保护层余量|本次未执行乘积矩阵|本次不再执行乘积矩阵计算|静态试算及危险性矩阵需经专业核定/)
+  }
   const fixedHeight = locator => locator.evaluate(element => Math.abs(element.scrollHeight - element.clientHeight) <= 1)
   async function downloadHtml() {
     const event = page.waitForEvent('download')
@@ -292,6 +302,10 @@ try {
   assert.equal(await roads.count(), 540)
   assert.equal(await roads.evaluateAll(lines => lines.reduce((count, line) => count + line.points.length, 0)), 3946)
   assert.deepEqual(await home.locator('.staticColumn h3').allTextContents(), ['积水区', '钻孔涌水量', '工作面信息'])
+  await home.getByRole('columnheader', { name: '煤厚/m', exact: true }).waitFor()
+  assert.deepEqual(await home.locator('.staticColumn th').allTextContents(),
+    ['积水区编号', '积水量/m³', '水位标高/m', '钻孔编号', '涌水量[L/(s·m)]', '回采进尺/m', '煤厚/m'])
+  assert.ok(await home.getByRole('columnheader').evaluateAll(cells => cells.every(cell => getComputedStyle(cell).fontWeight === '400')))
   const firstArea = home.getByRole('row').filter({ hasText: 'JSH-001' })
   assert.match(await firstArea.innerText(), /746.*912～914\.4/s)
   await firstArea.getByRole('button').click()
@@ -328,7 +342,7 @@ try {
   await page.mouse.move(3, 3)
   await shot('home')
   await historyCharts.nth(1).getByRole('button', { name: '明细' }).click()
-  await dialog.getByRole('columnheader', { name: '读数（m）' }).waitFor()
+  await dialog.getByRole('columnheader', { name: '读数/m', exact: true }).waitFor()
   assert.equal(historyJobs.length, 4)
   await click('关闭')
 
@@ -391,17 +405,50 @@ try {
   assert.match(overviewConclusion, /红色预警（I级）/)
   const warningLabels = ['无预警', '蓝色预警（IV级）', '黄色预警（III级）', '橙色预警（II级）', '红色预警（I级）']
   assert.match(overviewConclusion, /紧急规则 R1/)
-  assert.deepEqual(await overview.locator('.summary small').allTextContents(), ['综合预警 试算', '判定方式', '监测复合预警', '积水区距离'])
+  assert.deepEqual(await overview.locator('.summary small').allTextContents(), ['综合预警', '判定方式', '监测复合预警', '积水区距离'])
+  assert.match(await page.locator('.pageBar small').innerText(), /模型研判$/)
+  assert.equal(await overview.locator('.summary strong.risk4').innerText(), WARNING_LEVELS.red.name)
   assert.deepEqual(await tableHeadings(overview), [['静态指标', '判定等级'], ['动态指标', '判定等级']])
   const overviewResponse = overview.locator('.responseMeasures')
-  const responseText = async container => container.locator('.responseMeasures dd').allTextContents()
   const emergencyMeasures = Object.values(emergency.comprehensiveAssessment.responseMeasures)
-  assert.deepEqual(await responseText(overview), emergencyMeasures)
-  assert.match(await overviewResponse.innerText(), /项目预案参考/)
+  const basis = '《煤矿防治水细则》、《矿山安全风险监测预警处置工作管理办法（试行）》、《煤矿水害防治第6部分:水害风险监测预警系统》、《矿井水害应急预案》'
+  const redSentence = `I040206 工作面顶板水害综合预警等级为红色预警（I级），依据${basis}，停产撤人，启动应急预案，立即启动抗灾强排(2×1100 m³/h)，停止无关作业。`
+  assert.deepEqual(await overviewMeasures(), emergencyMeasures)
+  assert.deepEqual(await overviewResponse.locator('dt').allTextContents(), ['处置措施', '排水/现场动作'])
+  assert.equal(await overviewResponse.locator('p').count(), 0)
   const overviewGrades = await assessmentTables(overview)
   assert.deepEqual(overviewGrades.map(row => row[0]), ['富水性等级', '保护层厚度等级', '危险性等级', '降雨量', '长观孔水位标高', '矿井涌水量', '矿井排水量'])
   assert.ok(await fixedHeight(overview))
   assert.equal(await overview.locator('canvas').getAttribute('data-roof-map'), 'hazard')
+
+  const resultGrid = overview.locator('.resultGrid')
+  const overviewRowHeight = await resultGrid.locator('.gradeTable tbody tr').first().evaluate(row => row.getBoundingClientRect().height)
+  try {
+    for (const zoom of [1, 0.8, 1.5]) {
+      await page.locator('html').evaluate((element, zoom) => { element.style.zoom = zoom }, zoom)
+      const { widths, rowHeights, bottoms, gridBottom, contentBottom } = await resultGrid.evaluate((grid, zoom) => {
+        const tables = [...grid.querySelectorAll('.gradeTable')]
+        const right = grid.querySelector('.resultTables')
+        right.scrollTop = right.scrollHeight
+        return {
+          widths: tables.map(table => table.getBoundingClientRect().width),
+          rowHeights: tables.map(table => table.tBodies[0].rows[0].getBoundingClientRect().height),
+          bottoms: [
+            grid.querySelector('.resultMap').getBoundingClientRect().bottom,
+            tables[1].closest('.panel').getBoundingClientRect().bottom,
+          ],
+          gridBottom: grid.getBoundingClientRect().bottom,
+          contentBottom: grid.parentElement.getBoundingClientRect().bottom - parseFloat(getComputedStyle(grid.parentElement).paddingBottom) * zoom,
+        }
+      }, zoom)
+      for (const [left, right] of [widths, rowHeights, bottoms]) assert.ok(Math.abs(left - right) <= 1, `缩放比例 ${zoom}：${left} / ${right}`)
+      assert.ok(Math.abs(gridBottom - contentBottom) <= 1, `缩放比例 ${zoom} 时概览应填满可用高度`)
+      assert.ok(Math.abs(rowHeights[0] - overviewRowHeight * zoom) <= 2, `缩放比例 ${zoom} 时表格行高应随内容缩放`)
+    }
+  } finally {
+    await page.locator('html').evaluate(element => { element.style.removeProperty('zoom') })
+    await resultGrid.locator('.resultTables').evaluate(element => { element.scrollTop = 0 })
+  }
 
   for (const [name, kind] of [['富水性分区图', 'richness'], ['导水通道分区图', 'channel'], ['危险性分区图', 'hazard']]) {
     await click(name)
@@ -429,12 +476,13 @@ try {
   assert.notEqual(await hazardCanvas.evaluate(element => element.toDataURL()), zoomed)
   const panned = await hazardCanvas.evaluate(element => element.toDataURL())
   for (const [name, expected] of [
-    ['富水性等级', '0.0906'], ['保护层厚度等级', '19.04'], ['危险性等级', '两个分项代表等级查表'],
-    ['降雨量', '12 h'], ['长观孔水位标高', '历史最大变幅'], ['矿井涌水量', '连续 7 天'],
-    ['矿井排水量', '96390'], ['监测复合预警', '水位 / 涌水'], ['积水区距离', '最短距离'], ['判定方式', '本次未执行乘积矩阵'],
+    ['富水性等级', '判定区间[L/(s·m)]'], ['保护层厚度等级', '判定区间/m'], ['危险性等级', '两个分项代表等级查表'],
+    ['降雨量', '累计雨量/mm'], ['长观孔水位标高', '历史最大变幅'], ['矿井涌水量', '涌水量增幅/%'],
+    ['矿井排水量', '96390'], ['监测复合预警', '水位 / 涌水'], ['积水区距离', '最短距离/m'], ['判定方式', '紧急预警规则 R1'],
   ]) {
     await overview.getByRole('button', { name, exact: !['监测复合预警', '积水区距离', '判定方式'].includes(name) }).click()
     assert.ok((await dialog.innerText()).includes(expected))
+    if (name === '保护层厚度等级') assert.match(await dialog.innerText(), /1～10 m.*19\.04/s)
     if (name === '危险性等级') {
       assert.equal(await dialog.locator('.ruleMatrix tbody tr td').count(), 25)
       assert.match(await dialog.locator('.ruleMatrix .matchedCell').innerText(), /5 级.*危险区/s)
@@ -442,6 +490,12 @@ try {
     }
     if (name === '矿井排水量') {
       assert.deepEqual(await dialog.locator('.ruleTable tbody td:last-child').allTextContents(), warningLabels)
+    }
+    if (name === '积水区距离') assert.match(await dialog.innerText(), /JSH-001.*1362\.95 m/)
+    if (name === '监测复合预警') {
+      assert.equal(await dialog.locator('.matchedCell').innerText(), WARNING_LEVELS.none.name)
+      assert.equal(await dialog.locator('.matchedAxis').evaluateAll(cells =>
+        cells.every(cell => getComputedStyle(cell).fontWeight === '650')), true)
     }
     if (['降雨量', '长观孔水位标高', '矿井涌水量', '矿井排水量'].includes(name)) {
       const explanation = await dialog.innerText()
@@ -458,6 +512,7 @@ try {
     if (name === '判定方式') {
       assert.match(await dialog.locator('.matchedRow').innerText(), /R1/)
       assert.equal(await dialog.locator('.ruleMatrix .matchedCell').count(), 0)
+      assert.doesNotMatch(await dialog.innerText(), /本次未执行乘积矩阵|JSH-001/)
       await page.mouse.click(3, 3)
     } else await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'hidden' })
@@ -471,10 +526,8 @@ try {
   assert.deepEqual(await report.locator('canvas').evaluateAll(elements => elements.map(element => element.dataset.roofMap)), ['richness', 'channel', 'hazard'])
   assert.equal(await report.locator('.summary').innerText(), overviewConclusion)
   assert.deepEqual(await assessmentTables(report), overviewGrades)
-  assert.match(await report.locator('.comprehensiveConclusion').innerText(), /本次不再执行乘积矩阵计算/)
-  assert.deepEqual(await report.locator(':scope > h3').allTextContents(), ['一、综合预警', '二、静态评估', '三、动态评估', '四、处置措施', '五、数据来源'])
-  assert.deepEqual(await responseText(report), emergencyMeasures)
-  assert.match(await report.locator('.responseMeasures').innerText(), /《矿井水害应急预案》/)
+  assert.match(await report.locator('.comprehensiveConclusion').innerText(), /满足紧急预警规则 R1/)
+  await checkReportBody(report, redSentence)
   const headerTop = (await page.locator('.resultPage > header').boundingBox()).y
   await page.locator('.reportScroll').evaluate(element => { element.scrollTop = 450 })
   assert.ok(await page.locator('.reportScroll').evaluate(element => element.scrollTop > 0))
@@ -488,14 +541,13 @@ try {
   const html = await downloadHtml()
   assert.equal((html.match(/data:image\/png/g) ?? []).length, 3)
   assert.ok(!html.includes('session='))
-  assert.ok(html.includes(sources.configurationRevision))
+  assert.ok(!html.includes(sources.configurationRevision))
   for (const name of warningLabels) assert.ok(html.includes(name), name)
   await offline.setContent(html)
   assert.ok(await offline.evaluate(() => Array.from(document.images).every(image => image.naturalWidth > 0)))
   assert.equal(await offline.locator('article .summary').innerText(), overviewConclusion)
   assert.deepEqual(await assessmentTables(offline.locator('article')), overviewGrades)
-  assert.deepEqual(await responseText(offline.locator('article')), emergencyMeasures)
-  assert.match(await offline.locator('.responseMeasures').innerText(), /《矿井水害应急预案》/)
+  await checkReportBody(offline.locator('article'), redSentence)
   const offlineRule = offline.getByRole('button', { name: '危险性等级', exact: true })
   await offlineRule.click()
   await offline.getByRole('dialog', { name: '危险性等级判定规则' }).waitFor()
@@ -513,7 +565,7 @@ try {
     await click('打印 / 保存 PDF')
     await printFrame.locator('html[data-test-print-invoked]').waitFor({ state: 'attached' })
     assert.equal(await printFrame.locator('figure img').count(), 3)
-    assert.deepEqual(await responseText(printFrame.locator('article')), await responseText(report))
+    await checkReportBody(printFrame.locator('article'), await reportMeasures(report))
     assert.deepEqual(await tableHeadings(printFrame.locator('article')), [['静态指标', '判定等级'], ['动态指标', '判定等级']])
     await page.locator(printIframe).evaluate(frame => frame.contentWindow.dispatchEvent(new Event('afterprint')))
   }
@@ -544,16 +596,27 @@ try {
   }
   await page.setViewportSize({ width: 1410, height: 850 })
 
-  // 独立试算配置用于覆盖乘积矩阵和无法判定分支，生产配置保持原值。
+  // 用独立资料覆盖蓝色、橙色矩阵结论及无法判定分支。
   const fixtureDir = await mkdtemp(join(tmpdir(), 'roof-comprehensive-browser-'))
   const mineCatalogFile = join(fixtureDir, 'mines.yaml')
   try {
     const original = await readFile(join(root, 'dist/mines.yaml'), 'utf8')
-    const fixture = original.replace('spacingM: 4.93', 'spacingM: 300')
-    assert.notEqual(fixture, original)
-    await writeFile(mineCatalogFile, fixture, 'utf8')
-    assessmentConfig = { ...config, mineCatalogFile }
-    for (const method of ['matrix', 'unavailable']) {
+    const spatialFile = String(mine.spatialDataFile)
+    const orangeSpatial = JSON.parse(await readFile(join(root, DEPLOYED_STATIC_DATA_DIR, spatialFile), 'utf8'))
+    for (const hole of orangeSpatial.钻孔涌水量列表) hole.单位涌水量q *= 0.75
+    orangeSpatial.积水区列表[0].顶点坐标列表 = orangeSpatial.工作面列表
+      .find(face => face.工作面编号 === emergency.workfaceCode).顶点坐标列表
+    await writeFile(join(fixtureDir, spatialFile), JSON.stringify(orangeSpatial), 'utf8')
+    for (const [method, grade, spacingM] of [
+      ['matrix', WARNING_LEVELS.blue.grade, 300],
+      ['matrix', WARNING_LEVELS.orange.grade, 120],
+      ['unavailable', null, 300],
+    ]) {
+      const fixture = original.replace('spacingM: 4.93', 'spacingM: ' + spacingM)
+      assert.notEqual(fixture, original)
+      await writeFile(mineCatalogFile, fixture, 'utf8')
+      assessmentConfig = grade === WARNING_LEVELS.orange.grade
+        ? { ...config, mineCatalogFile, staticDataDir: fixtureDir } : { ...config, mineCatalogFile }
       omitBoreholeHistory = method === 'unavailable'
       partialRain = method === 'unavailable'
       drainageAmount = method === 'matrix' ? 96390 : 30000
@@ -563,13 +626,14 @@ try {
       const assessment = assessmentDelivery.assessment
       const result = assessment.comprehensiveAssessment
       assert.equal(result.method, method)
+      assert.equal(result.warningGrade, grade)
       if (method === 'matrix') {
         assert.ok(result.responseMeasures)
         assert.match(await overview.locator('.responseAlert').innerText(), /矿井排水量：红色预警（I级）/)
-        assert.deepEqual(await responseText(overview), Object.values(result.responseMeasures))
+        assert.deepEqual(await overviewMeasures(), Object.values(result.responseMeasures))
       } else {
         assert.equal(result.responseMeasures, null)
-        assert.match(await overviewResponse.innerText(), /未形成对应的项目预案参考/)
+        assert.match(await overviewResponse.innerText(), /处置措施未判定/)
       }
       const summary = await overview.locator('.summary').innerText()
       assert.match(summary, method === 'matrix' ? /乘积矩阵/ : /无法判定/)
@@ -585,6 +649,11 @@ try {
         await dynamic.getByRole('button', { name: '降雨量', exact: true }).click()
         assert.equal(await dialog.locator('.matchedRow').count(), 2)
         await page.keyboard.press('Escape')
+        await overview.getByRole('button', { name: /监测复合预警/ }).click()
+        assert.match(await dialog.innerText(), /长观孔水位标高：.+/)
+        assert.match(await dialog.innerText(), /监测复合预警：未判定/)
+        assert.equal(await dialog.locator('.matchedCell').count(), 0)
+        await page.keyboard.press('Escape')
       }
       await overview.getByRole('button', { name: /判定方式/ }).click()
       const matches = dialog.locator('.matchedCell')
@@ -594,15 +663,21 @@ try {
       await click('分析报告')
       assert.equal(await report.locator('.summary').innerText(), summary)
       assert.equal(await report.locator('.comprehensiveConclusion').innerText(), result.description)
-      assert.deepEqual(await responseText(report), result.responseMeasures ? Object.values(result.responseMeasures) : [])
+      const sentence = result.responseMeasures
+        ? `${assessment.workfaceCode} 工作面顶板水害综合预警等级为${formatWarningGrade(grade)}，依据${basis}，${Object.values(result.responseMeasures).join('，')}。`
+        : '综合预警等级未确定，处置措施未判定。'
+      await checkReportBody(report, sentence)
+      if (method === 'unavailable') assert.match(await report.innerText(), /未完整核查.*综合判定缺项/s)
       assert.equal(await report.locator('.ruleTable:visible').count(), method === 'matrix' ? 1 : 0)
       await offline.goto('about:blank')
       await offline.setContent(await downloadHtml())
       assert.equal(await offline.locator('article .summary').innerText(), summary)
+      await checkReportBody(offline.locator('article'), sentence)
       assert.ok((await offline.pdf({ format: 'A4', printBackground: true })).length > 10000)
       await checkPrint()
     }
   } finally {
+    await rm(join(fixtureDir, String(mine.spatialDataFile)), { force: true })
     await rm(mineCatalogFile, { force: true })
     await rmdir(fixtureDir)
   }
@@ -634,7 +709,8 @@ try {
     await click('分析报告')
     await offline.goto('about:blank')
     await offline.setContent(await downloadHtml())
-    assert.deepEqual(await responseText(offline.locator('article')), [])
+    await checkReportBody(report, '本次快照未保存处置措施。')
+    await checkReportBody(offline.locator('article'), '本次快照未保存处置措施。')
     await offline.getByRole('button', { name: '矿井排水量', exact: true }).click()
     assert.equal(await offline.locator('dialog .ruleTable').count(), 1)
   } finally {

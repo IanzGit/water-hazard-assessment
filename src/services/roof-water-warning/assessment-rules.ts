@@ -191,23 +191,23 @@ export const COMPREHENSIVE_WARNING_MATRIX = [
 // ── 处置措施 ──────────────────────────────────────────────────────────────
 
 // 以下原文来自 temp/工作面顶板水害预警判定规则.md 的“处置措施”表，用于展示项目预案参考。
-export const RESPONSE_MEASURES_BASIS = '依据《煤矿防治水细则》、《矿山安全风险监测预警处置工作管理办法（试行）》、《煤矿水害防治第6部分:水害风险监测预警系统》、《矿井水害应急预案》。'
+export const RESPONSE_MEASURES_BASIS = '《煤矿防治水细则》、《矿山安全风险监测预警处置工作管理办法（试行）》、《煤矿水害防治第6部分:水害风险监测预警系统》、《矿井水害应急预案》'
 
 export const RESPONSE_MEASURES_BY_GRADE = {
   [WARNING_LEVELS.blue.grade]: {
-    disposalMeasures: '地测部门排查原因，加强监测。',
+    disposalMeasures: '地测部门排查原因，加强监测',
     fieldActions: '加强涌水观测频次，核实水仓水位与长观孔，检查疏放水效果，关注降雨及构造区',
   },
   [WARNING_LEVELS.yellow.grade]: {
-    disposalMeasures: '地测科排查，上报防治水副总，组织排除异常。',
+    disposalMeasures: '地测科排查，上报防治水副总，组织排除异常',
     fieldActions: '主泵房工作泵全部投运，备泵待命，清挖水沟、核实水仓空仓率',
   },
   [WARNING_LEVELS.orange.grade]: {
-    disposalMeasures: '矿总工程师组织责任科室对矿井水害险情会诊，制定方案，消除险情。',
+    disposalMeasures: '矿总工程师组织责任科室对矿井水害险情会诊，制定方案，消除险情',
     fieldActions: '启动备用泵转热备，采区临时水仓预抽，做好限产/停产撤人准备',
   },
   [WARNING_LEVELS.red.grade]: {
-    disposalMeasures: '停产撤人，启动应急预案。',
-    fieldActions: '立即启动抗灾强排(2×1100 m³/h)，停止无关作业，停产撤人',
+    disposalMeasures: '停产撤人，启动应急预案',
+    fieldActions: '立即启动抗灾强排(2×1100 m³/h)，停止无关作业',
   },
 } as const

@@ -106,12 +106,12 @@ export const styles = /* css */ `
 }
 .wh .sectionTitle > span { color: var(--muted); }
 .wh .parameters { display: grid; grid-template-columns: 1fr 1fr; background: #fafbfc; border-bottom: 1px solid var(--line); }
-.wh .parameters b { padding: 6px 7px; display: flex; flex-wrap: wrap; gap: 1px 6px; justify-content: space-between; }
-.wh .parameters b + b { border-left: 1px solid var(--line); }
+.wh .parameters > div { padding: 6px 7px; display: flex; flex-wrap: wrap; gap: 1px 6px; justify-content: space-between; }
+.wh .parameters > div + div { border-left: 1px solid var(--line); }
 .wh .scroll { overflow: auto; min-height: 0; }
 .wh table { width: 100%; border-spacing: 0; text-align: left; font-size: 13px; }
 .wh th, .wh td { padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; overflow-wrap: anywhere; }
-.wh th { background: #f5f6f8; font-weight: 600; }
+.wh th { background: #f5f6f8; font-weight: 400; }
 .wh .scroll thead th { position: sticky; top: 0; z-index: 1; }
 .wh tbody tr:last-child td { border-bottom: 0; }
 .wh td .link { padding: 0; min-height: 22px; white-space: normal; text-align: left; }
@@ -170,23 +170,21 @@ export const styles = /* css */ `
 .wh .summary small { display: block; margin-bottom: 2px; }
 .wh .summary strong { font-size: 19px; }
 .wh .summary b { font-size: 14px; }
-.wh .trial { margin-left: 4px; color: #614c20; background: #faf5e8; padding: 0 4px; }
 .wh .chevron { color: #6b7685; }
 .wh .summary .chevron { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); }
 .wh .responseMeasures { flex: none; border: 1px solid var(--line); padding: 7px 10px; min-width: 0; overflow-wrap: anywhere; }
 .wh .responseMeasures p { margin: 0; }
-.wh .responseMeasures p + p, .wh .responseColumns + p { margin-top: 5px; }
-.wh .responseColumns { margin: 5px 0 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.wh .responseAlert + p, .wh .responseAlert + .responseColumns { margin-top: 5px; }
+.wh .responseColumns { margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .wh .responseColumns > div { min-width: 0; padding-right: 10px; }
 .wh .responseColumns > div + div { border-left: 1px solid var(--line); padding: 0 0 0 10px; }
 .wh .responseColumns dt { font-weight: 650; }
 .wh .responseColumns dd { margin: 2px 0 0; }
 .wh .responseAlert { border-left: 2px solid #ad4600; padding-left: 6px; }
 .wh .responseAlert span + span { margin-left: 8px; }
-.wh .overview > .responseMeasures > .muted { display: none; }
 .wh .resultGrid {
   flex: 1; display: grid; grid-template-columns: minmax(315px, 57fr) minmax(230px, 43fr);
-  min-height: 0; gap: 8px; overflow: auto hidden;
+  grid-template-rows: minmax(0, 1fr); min-height: 0; gap: 8px; overflow: auto hidden;
 }
 .wh .mapTabs { border-bottom: 1px solid var(--line); flex: none; padding: 0 6px; }
 .wh .mapTabs button { min-height: 35px; }
@@ -197,7 +195,9 @@ export const styles = /* css */ `
 .wh .interactive { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .wh .interactive .roofViewport { aspect-ratio: auto; flex: 1; }
 .wh .resultTables { display: flex; flex-direction: column; gap: 8px; }
-.wh .resultTables > .panel { flex-shrink: 0; }
+/* 两个面板分配剩余高度，表格行高随内容。 */
+.wh .resultTables > .panel { flex: 1 0 auto; }
+.wh .resultTables .gradeTable { table-layout: fixed; }
 .wh .gradeTable th { width: 50%; }
 .wh .gradeTable td { position: relative; }
 .wh .gradeTable td:last-child { padding-right: 20px; }
@@ -274,7 +274,7 @@ export const REPORT_PRINT_STYLES = /* css */ `
   .wh.standalone { padding: 0; background: #fff; }
   .wh .paper { border: 0; padding: 0; max-width: none; }
   .wh .paper h2, .wh .paper h3, .wh .paper h4 { break-after: avoid; }
-  .wh .paper table, .wh .paper figure, .wh .paper .summary, .wh .paper .responseMeasures, .wh .reportSection:has(figure) { break-inside: avoid; }
+  .wh .paper table, .wh .paper figure, .wh .paper .summary, .wh .reportSection:has(figure) { break-inside: avoid; }
   .wh .paper .roofFigure { max-width: 158mm; }
   .wh .paper .gradeTable button, .wh .paper .summary button { color: inherit; pointer-events: none; }
   .wh .paper h4 button, .wh .paper .chevron, .wh dialog { display: none !important; }

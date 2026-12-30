@@ -64,7 +64,7 @@ test('紧急规则按 R1、R2、R3 优先级，仅使用已确定的证据', () 
   assert.doesNotMatch(r3.description,/监测复合预警达到橙色|顶板预警达到橙色/)
   for (const [id, result] of [['R1', r1], ['R2', r2], ['R3', r3]] as const) {
     assert.deepEqual([result.method, result.emergencyRuleId, result.warningGrade, result.matrixResult], ['emergency', id, 4, null])
-    assert.match(result.description, new RegExp(`满足紧急预警规则 ${id}，.*综合预警等级为红色预警（I级）。.*不再执行乘积矩阵计算`))
+    assert.match(result.description, new RegExp(`满足紧急预警规则 ${id}，.*综合预警等级为红色预警（I级）。$`))
     assert.equal('emergencyRule' in result, false)
   }
   const roofOnly = assessComprehensive({ ...example, C4: grade(3), inflow: { grade: null, increasePercent: null } })
@@ -129,12 +129,12 @@ test('固定综合矩阵 16 档逐项符合原乘积判据', () => {
   }
 })
 
-test('四级预案保留原文，处置参考按最终综合等级匹配', () => {
+test('四级预案可连续拼接，处置参考按最终综合等级匹配', () => {
   assert.deepEqual(Object.values(RESPONSE_MEASURES_BY_GRADE).map(({ disposalMeasures, fieldActions }) => [disposalMeasures, fieldActions]), [
-    ['地测部门排查原因，加强监测。', '加强涌水观测频次，核实水仓水位与长观孔，检查疏放水效果，关注降雨及构造区'],
-    ['地测科排查，上报防治水副总，组织排除异常。', '主泵房工作泵全部投运，备泵待命，清挖水沟、核实水仓空仓率'],
-    ['矿总工程师组织责任科室对矿井水害险情会诊，制定方案，消除险情。', '启动备用泵转热备，采区临时水仓预抽，做好限产/停产撤人准备'],
-    ['停产撤人，启动应急预案。', '立即启动抗灾强排(2×1100 m³/h)，停止无关作业，停产撤人'],
+    ['地测部门排查原因，加强监测', '加强涌水观测频次，核实水仓水位与长观孔，检查疏放水效果，关注降雨及构造区'],
+    ['地测科排查，上报防治水副总，组织排除异常', '主泵房工作泵全部投运，备泵待命，清挖水沟、核实水仓空仓率'],
+    ['矿总工程师组织责任科室对矿井水害险情会诊，制定方案，消除险情', '启动备用泵转热备，采区临时水仓预抽，做好限产/停产撤人准备'],
+    ['停产撤人，启动应急预案', '立即启动抗灾强排(2×1100 m³/h)，停止无关作业'],
   ])
   const lowInputs = { C1: grade(1), C3: grade(1), C4: grade(0), C5: grade(0), C6: grade(1), inflow: example.inflow }
   const blue = assessComprehensive(lowInputs)

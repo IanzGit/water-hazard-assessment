@@ -119,13 +119,12 @@ function renderAssessmentMarkdown(assessment: RoofWaterAssessmentResult): string
     unavailableReason } = assessment
   if (unavailableReason) return `**无法评估**　${clean(unavailableReason)}缺项不代表无风险。`
   const lines = [`## ${clean(assessment.mineName ?? '')} · ${clean(workfaceCode)} 工作面顶板水害研判`,
-    '', `**${labels[assessmentScope]} · ${assessmentStatus}**` + (assessmentTime ? `　研判时刻 ${assessmentTime}（北京时间）` : '')]
+    '', `**模型研判 · ${labels[assessmentScope]} · ${assessmentStatus}**` + (assessmentTime ? `　研判时刻 ${assessmentTime}（北京时间）` : '')]
   if (assessmentStatus !== '完成') lines.push('', '缺项不代表无风险。')
   appendComprehensive(lines, assessment)
   if (staticAssessment) {
     const rows = staticAssessmentRows(staticAssessment)
-    lines.push('', '### 静态试算', '', '采用当前本矿边界、钻孔和煤厚资料。静态试算及危险性矩阵需经专业核定。试算等级不能证明现场实际导通。',
-      '', '| 工作面指标 | 代表值 | 等级 | 说明 |', '|---|---:|---|---|')
+    lines.push('', '### 静态评估', '', '| 工作面指标 | 代表值 | 等级 | 说明 |', '|---|---:|---|---|')
     for (const { title, valueText, gradeText, unavailableReason } of rows) {
       lines.push(`| ${title} | ${valueText} | ${gradeText} | ${clean(unavailableReason ?? '')} |`)
     }
@@ -155,7 +154,7 @@ function appendComprehensive(lines: string[], assessment: RoofWaterAssessmentRes
   const { method, emergencyRuleId, matrixResult, warningGrade, monitoringComposite, missingIndicators, uncheckedRules, description, responseMeasures } = comprehensiveAssessment
   const methodLabel = method === 'emergency' ? emergencyRuleId : '乘积矩阵'
   const heading = warningGrade === null ? '综合等级无法确定' : `${formatWarningGrade(warningGrade)} · ${methodLabel}`
-  lines.push('', '### 工作面综合预警 · 试算', '', `**${heading}**`, '', clean(description), '', '#### 综合预警依据')
+  lines.push('', '### 工作面综合预警', '', `**${heading}**`, '', clean(description), '', '#### 综合预警依据')
 
   lines.push('', '监测复合预警 ' + formatMonitoringComposite(monitoringComposite) + '。')
   if (waterloggedAreaAssessment?.description) lines.push('', clean(waterloggedAreaAssessment.description))
@@ -169,7 +168,7 @@ function appendComprehensive(lines: string[], assessment: RoofWaterAssessmentRes
     lines.push('', '#### 处置措施 · 项目预案参考', '',
       '- 处置措施：' + clean(responseMeasures.disposalMeasures),
       '- 排水/现场动作：' + clean(responseMeasures.fieldActions), '',
-      RESPONSE_MEASURES_BASIS, '本次为试算，措施仅作项目预案参考，现场处置以确认的预案和指令为准。')
+      `依据${RESPONSE_MEASURES_BASIS}。`)
   } else if (warningGrade === null) {
     lines.push('', '综合预警等级未确定，本次未形成对应的项目预案参考。')
   }

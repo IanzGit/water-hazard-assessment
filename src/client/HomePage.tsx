@@ -26,7 +26,7 @@ function HistoryReadings({ snapshot }: { snapshot: HistoryMonitoringSnapshot }) 
     {snapshot.readings.length > 0 && <>
       <div className="scroll historyReadings">
         <table>
-          <thead><tr><th>采集时间（北京时间）</th><th>读数{snapshot.unit && '（' + snapshot.unit + '）'}</th><th>状态</th></tr></thead>
+          <thead><tr><th>采集时间（北京时间）</th><th>读数{snapshot.unit && '/' + snapshot.unit}</th><th>状态</th></tr></thead>
           <tbody>{snapshot.readings.slice(page * pageSize, (page + 1) * pageSize).map((row, i) => (
             <tr key={i}><td>{row.time}</td><td>{row.value ?? '—'}</td><td>{row.status}</td></tr>
           ))}</tbody>
@@ -141,8 +141,8 @@ export function HomePage({ mineOverview, session, select, busy, workfaceLoading,
             <div className="sectionTitle"><h3>{title}</h3></div>
             <div className="scroll">
               {Array.isArray(rows) && rows.length ? <table>
-                <thead>{areas ? <tr><th>积水区编号</th><th>积水量（m³）</th><th>水位标高（m）</th></tr>
-                  : <tr><th>钻孔编号</th><th>单位涌水量 q［L/(s·m)］</th></tr>}</thead>
+                <thead>{areas ? <tr><th>积水区编号</th><th>积水量/m³</th><th>水位标高/m</th></tr>
+                  : <tr><th>钻孔编号</th><th>涌水量[L/(s·m)]</th></tr>}</thead>
                 <tbody>{rows.map((row, index) => {
                   const id = row[areas ? '积水区编号' : '钻孔编号']
                   const annotation = row.原始标注文字 ?? ''
@@ -161,13 +161,13 @@ export function HomePage({ mineOverview, session, select, busy, workfaceLoading,
         <section className="panel">
           <div className="sectionTitle"><h3>工作面信息</h3><span>{selectedWorkfaceCode}</span></div>
           <div className="parameters">
-            <b>裂采比 <span>{fractureMiningRatio ?? '—'}</span></b>
-            <b>保护层系数 <span>{protectionFactor ?? '—'}</span></b>
+            <div>裂采比 <span>{fractureMiningRatio ?? '—'}</span></div>
+            <div>保护层系数 <span>{protectionFactor ?? '—'}</span></div>
           </div>
           {(workfaceLoading || restriction) && <p className="notice">{workfaceLoading ? '读取工作面资料…' : restriction}</p>}
           <div className="scroll">
             {coalThicknessSamples.length ? <table>
-              <thead><tr><th>回采进尺（m）</th><th>煤厚（m）</th></tr></thead>
+              <thead><tr><th>回采进尺/m</th><th>煤厚/m</th></tr></thead>
               <tbody>{coalThicknessSamples.map(({ positionM, thicknessM }, index) => <tr key={index}>
                 <td>{positionM}</td><td>{thicknessM ?? '—'}</td>
               </tr>)}</tbody>

@@ -141,10 +141,10 @@ test('红柳当前 JSON 复算，井田图与两张工作面图分别使用约�
   close(waterRichness.specificCapacity!, 0.1591084000667563)
   close(waterConductingChannel.protectionMarginM!, -112.38558056955634)
   assert.deepEqual([waterRichness.grade, waterConductingChannel.grade, staticHazard.grade], [5,5,5])
-  assert.match(descriptions.waterRichness!, /I040206工作面.*疏放水前.*5级，划分为富水区。.*空间外推/)
+  assert.match(descriptions.waterRichness!, /I040206工作面.*疏放水前.*5级，划分为富水区。$/)
   assert.ok(descriptions.waterConductingChannel?.includes(`与${mine.workfaces[face].aquifer}的潜在导通情况`))
-  assert.match(descriptions.waterConductingChannel!, /I040206工作面.*5级（极强导通）.*模型试算.*完整工作面设计边界/)
-  assert.match(descriptions.staticHazard!, /顶板“三图”法.*I040206.*整体静态危险性为 5 级（危险区）/)
+  assert.match(descriptions.waterConductingChannel!, /I040206工作面.*5级（极强导通）。$/)
+  assert.match(descriptions.staticHazard!, /顶板“三图”法.*I040206.*整体静态危险性为 5 级（危险区）。$/)
 })
 
 test('25 种代表等级与每个有效网格按危险性矩阵分区', async () => {

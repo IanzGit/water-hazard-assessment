@@ -102,17 +102,14 @@ export async function analyzeStaticWaterHazard(
   const richnessGrade = richnessSummary.grade
   const richnessDescription = richnessGrade === null ? null
     : `基于${workface}工作面开采前的钻孔单位涌水量资料（疏放水前），绘制矿井富水性分区图并标定工作面位置。` +
-      `经分析，该工作面整体富水性为${richnessGrade}级，划分为${STATIC_PARTITION_RULES.richness.levels[richnessGrade - 1].name}。` +
-      '钻孔控制范围外的预测属于空间外推。'
+      `经分析，该工作面整体富水性为${richnessGrade}级，划分为${STATIC_PARTITION_RULES.richness.levels[richnessGrade - 1].name}。`
 
   const channelSummary = summarizeZone('channel', channelCells, channelIssue)
   const channelGrade = channelSummary.grade
   const channelDescription = channelGrade === null ? null
     : `根据${workface}工作面回采方向各位置的煤厚及水文地质资料，计算导水裂隙带发育高度和保护层余量，` +
       `分析导水裂隙带与${aquifer}的潜在导通情况，绘制导水通道分区图。` +
-      `经分析，该工作面导水通道代表等级为${channelGrade}级（${STATIC_PARTITION_RULES.channel.levels[channelGrade - 1].name}）。` +
-      '本次模型试算以完整工作面设计边界为范围，' +
-      `导水裂隙带高度公式适用于 ${FRACTURE_HEIGHT_RULE.minMiningHeightMInclusive}～${FRACTURE_HEIGHT_RULE.maxMiningHeightMInclusive} m 采高。`
+      `经分析，该工作面导水通道代表等级为${channelGrade}级（${STATIC_PARTITION_RULES.channel.levels[channelGrade - 1].name}）。`
 
   const hazardGrade = richnessGrade === null || channelGrade === null ? null
     : STATIC_HAZARD_MATRIX[richnessGrade - 1][channelGrade - 1]
@@ -120,12 +117,11 @@ export async function analyzeStaticWaterHazard(
     richnessSummary.unavailableReason && `富水性代表等级缺项（${richnessSummary.unavailableReason}）`,
     channelSummary.unavailableReason && `导水通道代表等级缺项（${channelSummary.unavailableReason}）`,
   ].filter(Boolean).join('，') : null
-  const hazardDescription = hazardGrade === null ? null
+  let hazardDescription = hazardGrade === null ? null
     : `基于顶板“三图”法，按危险性评价矩阵叠加富水性分区与导水通道分区。用 ${workface} 工作面的富水性代表等级 ${richnessGrade} 级与导水通道代表等级 ${channelGrade} 级查表，` +
-      `判定整体静态危险性为 ${hazardGrade} 级（${STATIC_PARTITION_RULES.hazard.levels[hazardGrade - 1].name}）。` +
-      (hazardCells.length
-        ? '局部危险性图在同一网格位置查表，仅对两项等级均有效的位置着色，请结合图件查看局部高等级和未分级区域。'
-        : '本次没有同时取得两项有效等级的网格，未形成局部危险性分区图。')
+      `判定整体静态危险性为 ${hazardGrade} 级（${STATIC_PARTITION_RULES.hazard.levels[hazardGrade - 1].name}）。`
+  if (hazardDescription && !hazardCells.length)
+    hazardDescription += '本次没有同时取得两项有效等级的网格，未形成局部危险性分区图。'
 
   const richnessMap = drawPartition('richness', richnessCells, richnessGrid, null)
   const channelMap = drawPartition('channel', channelCells, workfaceGrid, coveredEastings)
@@ -161,8 +157,8 @@ export async function analyzeStaticWaterHazard(
       staticHazard: { grade: hazardGrade, unavailableReason: hazardIssue },
     },
     descriptions: {
-      waterRichness: richnessDescription, // 工作面整体富水性分区结论及空间外推说明。
-      waterConductingChannel: channelDescription, // 保护对象的潜在导通试算结论及适用范围。
+      waterRichness: richnessDescription, // 工作面整体富水性分区结论。
+      waterConductingChannel: channelDescription, // 保护对象的潜在导通结论。
       staticHazard: hazardDescription, // 顶板“三图”法静态危险性分区结论。
     },
     mapData, // 供聊天与报告绘制的分区数据，没有可绘制图件时为空。

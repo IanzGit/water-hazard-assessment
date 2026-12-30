@@ -98,7 +98,7 @@ export function assessComprehensive(inputs: ComprehensiveAssessmentInputs): Comp
       ].filter(Boolean).join('，')
       evidence = `结合监测复合预警、积水区距离及顶板危险性分析，${triggers}`
     }
-    description = `${evidence}，满足紧急预警规则 ${emergencyRuleId}，${warningConclusion}本次不再执行乘积矩阵计算。`
+    description = `${evidence}，满足紧急预警规则 ${emergencyRuleId}，${warningConclusion}`
   } else if (matrixResult) {
     const { waterSourceIndex, waterSourceLevel, scores, comprehensiveRiskScore } = matrixResult
     const waterSourceNames = Object.keys(WATER_SOURCE_RULE.weightsThousandths)
