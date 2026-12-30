@@ -3,10 +3,11 @@ import type { Execution, ToolCapability } from '../../../../shared/plugin-contra
 import { authorizeTool } from '../../../../shared/runtime/authorization.ts'
 import { saveToolResultOnce } from '../../../../shared/runtime/tools.ts'
 import {
-  ASSESSMENT_TOOL_NAME, WORKFACE_CODE_PATTERN, ASSESSMENT_SCORE_NAMES, ASSESSMENT_MISSING_VALUE, WATER_SOURCE_FORMULA, GEOLOGY_TOOL_NAME,
+  ASSESSMENT_TOOL_NAME, WORKFACE_CODE_PATTERN, ASSESSMENT_MISSING_VALUE, GEOLOGY_TOOL_NAME,
   staticAssessmentRows, dynamicAssessmentRows, matrixScoreRows, formatWarningGrade, formatMonitoringComposite,
   type RoofWarningArgs, type RoofWaterAssessmentResult, type RoofWarningToolResult,
 } from '../contracts.ts'
+import { ASSESSMENT_SCORE_NAMES, STATIC_TRIAL_NOTE, waterSourceFormula } from '../services/roof-water-warning/assessment-rules.ts'
 import type { RoofWarningSettings } from '../services/roof-water-warning/mine-data.ts'
 import { analyzeRoofWaterWarning } from '../services/roof-water-warning/index.ts'
 import { createMonitoringAccess } from '../services/roof-water-warning/dynamic-assessment.ts'
@@ -123,7 +124,7 @@ function renderAssessmentMarkdown(assessment: RoofWaterAssessmentResult): string
   appendComprehensive(lines, assessment)
   if (staticAssessment) {
     const rows = staticAssessmentRows(staticAssessment)
-    lines.push('', '### 静态试算', '', '采用当前本矿边界、钻孔和煤厚资料。参考间距、保护层系数及分级判据待专业核定，试算等级不能证明现场实际导通。',
+    lines.push('', '### 静态试算', '', '采用当前本矿边界、钻孔和煤厚资料。' + STATIC_TRIAL_NOTE,
       '', '| 工作面指标 | 面积加权均值 | 等级 | 说明 |', '|---|---:|---|---|')
     for (const { title, valueText, gradeText, unavailableReason } of rows) {
       lines.push(`| ${title} | ${valueText} | ${gradeText} | ${clean(unavailableReason ?? '')} |`)
@@ -145,6 +146,7 @@ function renderAssessmentMarkdown(assessment: RoofWaterAssessmentResult): string
       if (details) lines.push('', `**${clean(title)}**　${clean(details)}`)
     }
   }
+  lines.push('', `规则版本　${assessment.sources.rulesRevision ?? '未记录'}`)
   return lines.join('\n')
 }
 
@@ -153,13 +155,13 @@ function appendComprehensive(lines: string[], assessment: RoofWaterAssessmentRes
   if (!comprehensiveAssessment) return
   const { method, emergencyRuleId, matrixResult, warningGrade, monitoringComposite, missingIndicators, uncheckedRules, description } = comprehensiveAssessment
   const methodLabel = method === 'emergency' ? emergencyRuleId : '乘积矩阵'
-  const heading = warningGrade === null ? '综合等级无法确定' : `${formatWarningGrade(warningGrade)}预警 · ${methodLabel}`
+  const heading = warningGrade === null ? '综合等级无法确定' : `${formatWarningGrade(warningGrade)} · ${methodLabel}`
   lines.push('', '### 工作面综合预警 · 试算', '', `**${heading}**`, '', clean(description), '', '#### 综合预警依据')
 
   lines.push('', '监测复合预警 ' + formatMonitoringComposite(monitoringComposite) + '。')
   if (waterloggedAreaAssessment?.description) lines.push('', clean(waterloggedAreaAssessment.description))
   if (matrixResult) {
-    lines.push('', WATER_SOURCE_FORMULA, '', '| 评分项 | 分项等级 | 评分 | 用途 |', '|---|---|---:|---|')
+    lines.push('', waterSourceFormula(), '', '| 评分项 | 分项等级 | 评分 | 用途 |', '|---|---|---:|---|')
     for (const { title, gradeText, score, role } of matrixScoreRows(assessment, matrixResult.scores)) {
       lines.push(`| ${title} | ${gradeText} | ${score} | ${role} |`)
     }

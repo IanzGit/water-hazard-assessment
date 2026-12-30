@@ -12,8 +12,9 @@ import {
 import {
   analyzeStaticWaterHazard, buildClippedGridCells, buildRichnessModel, interpolateCoalThicknessM,
   measureWaterloggedDistance, pointToPolygonDistanceM, polygonDistanceM,
-  protectionMarginM, selectNearestBorehole, summarizeZone, zoneGrade,
+  selectNearestBorehole, summarizeZone,
 } from '../src/services/roof-water-warning/static-assessment.ts'
+import { protectionMarginM, staticPartitionGrade } from '../src/services/roof-water-warning/assessment-rules.ts'
 import type { XY } from '../src/contracts.ts'
 
 const signal = new AbortController().signal
@@ -59,9 +60,18 @@ test('独立构建只交付当前登记文件，拒绝路径越界及目录链�
 })
 
 test('静态分级临界值、经验公式适用范围、裂采比取大及煤厚不外推', () => {
-  assert.deepEqual([0, 0.0906, 0.1112, 0.1319, 0.1526].map(v => zoneGrade('richness', v)), [1,2,3,4,5])
-  assert.deepEqual([15,10,5,0,-0.01].map(v => zoneGrade('channel', v)), [1,2,3,4,5])
-  assert.deepEqual([1,1.5,2.5,3.5,4.5].map(v => zoneGrade('hazard', v)), [1,2,3,4,5])
+  for (const [index, boundary] of [0.0906, 0.1112, 0.1319, 0.1526].entries()) {
+    assert.deepEqual([-1e-8, 0, 1e-8].map(offset => staticPartitionGrade('richness', boundary + offset)),
+      [index + 1, index + 2, index + 2])
+  }
+  for (const [index, boundary] of [15, 10, 5, 0].entries()) {
+    assert.deepEqual([-1e-8, 0, 1e-8].map(offset => staticPartitionGrade('channel', boundary + offset)),
+      [index + 2, index + 1, index + 1])
+  }
+  for (const [index, boundary] of [1.5, 2.5, 3.5, 4.5].entries()) {
+    assert.deepEqual([-1e-8, 0, 1e-8].map(offset => staticPartitionGrade('hazard', boundary + offset)),
+      [index + 1, index + 2, index + 2])
+  }
   assert.equal(protectionMarginM(0.9, 19, 100, 7), undefined)
   assert.equal(protectionMarginM(10.1, 19, 100, 7), undefined)
   assert.equal(protectionMarginM(1, 19, 100, 7), 63)
@@ -105,6 +115,13 @@ test('红柳当前 JSON 复算，井田图与两张工作面图分别使用约�
   assert.deepEqual(Object.keys(mapData!).sort(), ['faceBoundary', 'maps', 'mineBoundary', 'roadwayPolylines', 'samples', 'version', 'workface'])
   assert.deepEqual(Object.keys(partitionResults).sort(), ['staticHazard', 'waterConductingChannel', 'waterRichness'])
   assert.deepEqual(mapData?.maps.map(map => map.kind), ['richness', 'channel', 'hazard'])
+  // 98bc475 的原始网格布局及逐格等级（含所有未分级单元）。
+  assert.deepEqual(mapData!.maps.map(map =>
+    createHash('sha256').update(JSON.stringify([map.grid, map.grades])).digest('hex')), [
+    'fa4889735464877bbae8421690f93e7c4646d840c5f343991bfa8c5da30c4064',
+    '63bd6f2c33a1e5166b6faa329f63597475de23ea941bd3504d38ee19b7633d84',
+    '63bd6f2c33a1e5166b6faa329f63597475de23ea941bd3504d38ee19b7633d84',
+  ])
   assert.equal(mapData?.version, ROOF_MAPS_VERSION)
   assert.equal(mapData?.mineBoundary.length, 40)
   assert.equal(mapData?.roadwayPolylines.length, 540)
@@ -232,7 +249,7 @@ test('坐标选择最近单孔，C5 取最近区域，两项使用各自必需�
   assert.match((selectNearestBorehole({ ...settings,boreholes:{ end:{ code:'unknown' } } },spatial )).unavailableReason!,/监测点坐标/)
   const { description, ...distance } = measureWaterloggedDistance(spatial)
   assert.deepEqual(distance,{ areaId:'近', distanceM:30, warningGrade:3, unavailableReason:null })
-  assert.match(description!,/最近积水区为近.*最短平面距离为 30\.00 m.*橙色预警条件/)
+  assert.match(description!,/最近积水区为近.*最短平面距离为 30\.00 m.*橙色预警（II级）条件/)
   const withoutAreas = await loadSpatialData({ ...settings, spatialDataFile: '../outside.json' }, dir)
   const unavailable = measureWaterloggedDistance(withoutAreas)
   assert.match(unavailable.unavailableReason!, /路径/)

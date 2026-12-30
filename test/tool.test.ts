@@ -9,6 +9,7 @@ import { createRoofMapsStore } from '../src/host.ts'
 import { visibleViews } from '../src/client.ts'
 import { DAY_MS, formatPlatformCalendarTime, resolveAssessmentTime } from '../src/services/roof-water-warning/dynamic-assessment.ts'
 import { getCurrentTime, STATIC_DATA_SOURCE_DIR } from '../src/contracts.ts'
+import { ASSESSMENT_RULES_REVISION } from '../src/services/roof-water-warning/assessment-rules.ts'
 import type { RoofWarningArgs, RoofWarningToolResult } from '../src/contracts.ts'
 
 const workface = 'I040206'
@@ -88,6 +89,8 @@ test('工具只接受一个工作面和单时刻，旧参数以及模型传入�
 test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，跳过矩阵', async t => {
   const f = fixture()
   const result = await f.run(args,await configured(t))
+  assert.equal(result.assessment.sources.rulesRevision, ASSESSMENT_RULES_REVISION)
+  assert.ok(result.answer.includes(ASSESSMENT_RULES_REVISION))
   assert.equal(result.assessment.assessmentScope,'full')
   assert.ok(result.assessment.assessmentTime)
   assert.equal(result.assessment.assessmentStatus,'部分完成')
@@ -104,7 +107,7 @@ test('默认全评估，红柳静态 5 级触发 R1，保留分项和缺项，�
   assert.equal(comprehensive.matrixResult,null)
   assert.match(comprehensive.description,/静态危险性 5 级换算后的顶板预警达到红色/)
   assert.equal(result.answer.split(comprehensive.description).length,2)
-  assert.match(result.answer,/红色预警 · R1/)
+  assert.match(result.answer,/红色预警（I级） · R1/)
   assert.match(result.answer,/本次不再执行乘积矩阵计算/)
   assert.doesNotMatch(result.answer,/评分项|CSV|分析阶段状态|artifact|18415640|下载/)
   assert.deepEqual(tool.render({},result),[{ type:'text',text:result.answer }])
@@ -309,6 +312,10 @@ test('动态交付六个数值，基线不足仅影响水位等级，缺一个�
   }
   assert.deepEqual(dynamicAmounts(full), [18,36,72,0,1,0.5])
   const result = full.assessment.dynamicAssessment!
+  assert.deepEqual([
+    result.rainfall3h.rainfallCondition, result.rainfall6h.rainfallCondition, result.rainfall12h.rainfallCondition,
+    result.inflow.warningGrade, result.drainage.warningGrade, result.boreholeWaterLevel.warningGrade,
+  ], [0, 0, 1, 0, 0, null]) // 98bc475 同一组模拟输入的分项等级。
   const fields = ['description', 'pointCode', 'unavailableReason']
   assert.deepEqual(Object.keys(result).sort(), ['boreholeWaterLevel', 'drainage', 'inflow', 'rainfall12h', 'rainfall3h', 'rainfall6h'])
   for (const rainfall of [result.rainfall3h, result.rainfall6h, result.rainfall12h]) {
@@ -416,11 +423,11 @@ test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急�
   for (const row of [
     '| C1 富水性 | 1 级 | 1 | S1 权重 0.067 |',
     '| C3 静态危险性 | 1 级 | 1 | S1 权重 0.144 |',
-    '| C4 长观孔水位 | 未触发预警 | 0 | S1 权重 0.067 |',
-    '| C5 积水区距离 | 红色 | 4 | S1 权重 0.144 |',
+    '| C4 长观孔水位 | 无预警 | 0 | S1 权重 0.067 |',
+    '| C5 积水区距离 | 红色预警（I级） | 4 | S1 权重 0.144 |',
     '| C6 导水通道 | 5 级 | 4 | 通道档位 |',
   ]) assert.ok(result.answer.includes(row),row)
-  assert.match(result.answer,/橙色预警 · 乘积矩阵/)
+  assert.match(result.answer,/橙色预警（II级） · 乘积矩阵/)
   assert.match(result.answer,/C1 富水性/)
   assert.match(result.answer,/C6 导水通道/)
   assert.match(result.answer,/S1 = 0\.067×C1 \+ 0\.144×C3 \+ 0\.067×C4 \+ 0\.144×C5/)
@@ -438,7 +445,7 @@ test('矩阵路径正文展示 C1、C3～C6，保留橙色与未核查的紧急�
   f.exec.callId = 'with-drainage'
   const withDrainage = await f.run(args,{ ...settings,staticDataDir:files })
   assert.equal(withDrainage.assessment.dynamicAssessment?.drainage.warningGrade,4)
-  assert.match(withDrainage.answer,/截至北京时间2025-06-15 14:35:00，当日累计排水量为 96390 m³。.*达到红色预警条件/)
+  assert.match(withDrainage.answer,/截至北京时间2025-06-15 14:35:00，当日累计排水量为 96390 m³。.*达到红色预警（I级）条件/)
   assert.deepEqual(withDrainage.assessment.comprehensiveAssessment,result.assessment.comprehensiveAssessment)
   inflowStatus = 1
   f.exec.callId = 'red-inflow'

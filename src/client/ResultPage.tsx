@@ -1,12 +1,17 @@
 import React, { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
-  ASSESSMENT_SCORE_NAMES, WATER_SOURCE_FORMULA, STATIC_ZONE_DEFINITIONS, ZONE_THRESHOLDS, WARNING_NAMES,
-  DISTANCE_THRESHOLDS, DRAINAGE_THRESHOLDS, INFLOW_THRESHOLDS, RAINFALL_THRESHOLDS, WATER_LEVEL_THRESHOLDS,
-  WATER_SOURCE_THRESHOLDS_THOUSANDTHS, MATRIX_SCORE_THRESHOLDS, PROTECTION_FORMULA,
-  formatAssessmentValue, formatRainfallCondition, formatWarningGrade, matrixScoreRows, zoneGrade, hazardIndexForGrades,
-  matrixWarningGrade, monitoringCompositeForGrades,
+  formatAssessmentValue, formatRainfallCondition, formatWarningGrade, matrixScoreRows,
   type AssessmentPageSnapshot, type StaticMapKind, type WorkspaceTaskReceipt,
 } from '../contracts.ts'
+import {
+  ASSESSMENT_RULES_REVISION, ASSESSMENT_SCORE_NAMES, BOREHOLE_WATER_LEVEL_RULE, DRAINAGE_WARNING_RULE,
+  EMERGENCY_RULES, FRACTURE_HEIGHT_RULE, INFLOW_WARNING_RULE, MONITORING_COMPOSITE_RULE, PRODUCT_MATRIX_RULE,
+  RAINFALL_RULE, STATIC_PARTITION_RULES, STATIC_REPRESENTATIVE_BASIS, STATIC_TRIAL_NOTE,
+  WARNING_LEVELS, WATER_SOURCE_RULE, WATERLOGGED_DISTANCE_RULE,
+  boreholeWaterLevelBasis, emergencyRuleBasis, fractureHeightApplicability, fractureHeightBasis, inflowBasis,
+  matrixWarningGrade, monitoringCompositeBasis, monitoringCompositeForGrades, productRiskScore, rainfallBasis,
+  staticAssessmentScore, staticHazardIndex, staticPartitionGrade, staticPartitionName, staticScoreBasis, waterSourceFormula,
+} from '../services/roof-water-warning/assessment-rules.ts'
 import { RoofMapCanvas, renderStaticAssessmentMap } from './visuals.tsx'
 import { readSnapshot } from './workspace-api.ts'
 import { styles, REPORT_PRINT_STYLES } from './styles.ts'
@@ -14,43 +19,50 @@ import { styles, REPORT_PRINT_STYLES } from './styles.ts'
 const STATIC_KEYS = ['richness', 'channel', 'hazard'] as const
 const DYNAMIC_KEYS = ['rainfall', 'borehole', 'inflow', 'drainage'] as const
 const RULE_TITLES = {
-  richness: '富水性等级', channel: '保护层厚度等级', hazard: '危险性等级',
-  rainfall: '降雨量', borehole: '长观孔水位标高', inflow: '矿井涌水量', drainage: '矿井排水量',
-  composite: '监测复合预警', distance: '积水区距离', overall: '综合预警',
+  richness: STATIC_PARTITION_RULES.richness.ruleTitle, channel: STATIC_PARTITION_RULES.channel.ruleTitle, hazard: STATIC_PARTITION_RULES.hazard.ruleTitle,
+  rainfall: RAINFALL_RULE.name, borehole: BOREHOLE_WATER_LEVEL_RULE.name, inflow: INFLOW_WARNING_RULE.name, drainage: DRAINAGE_WARNING_RULE.name,
+  composite: MONITORING_COMPOSITE_RULE.name, distance: WATERLOGGED_DISTANCE_RULE.name, overall: '综合预警',
 }
 const MAP_TITLES = { richness: '富水性分区图', channel: '导水通道分区图', hazard: '危险性分区图' }
-const TRIAL_NOTE = '本矿静态参数与分级判据尚待专业核定。试算等级不能证明现场实际导通。'
+const HISTORICAL_RULE_NOTE = '无法核对本次结果的规则版本，保留原判定结果及说明。'
 type RuleKey = keyof typeof RULE_TITLES
 type Assessment = AssessmentPageSnapshot['assessment']
 type Indicator = { grade: number | null; text: string; description?: string | null; reason?: string | null; partial?: boolean }
 type Indicators = Record<RuleKey, Indicator>
 
-function warningLabel(grade: number | null) {
-  return grade === null ? '未判定' : formatWarningGrade(grade) + (grade === 0 ? '' : '预警')
+function hasMatchingRules(assessment: Assessment) {
+  return assessment.sources.rulesRevision === ASSESSMENT_RULES_REVISION
+}
+
+function warningLabel(grade: number | null, matchingRules = true) {
+  if (grade === null) return '未判定'
+  return matchingRules ? formatWarningGrade(grade) : `${grade} 级`
 }
 
 function rainWindows(assessment: Assessment) {
-  return [
-    { hours: 3, reading: assessment.dynamicAssessment?.rainfall3h },
-    { hours: 6, reading: assessment.dynamicAssessment?.rainfall6h },
-    { hours: 12, reading: assessment.dynamicAssessment?.rainfall12h },
-  ] as const
+  const { windows } = RAINFALL_RULE
+  return (Object.keys(windows) as (keyof typeof windows)[]).map((field, index) => ({
+    window: windows[field],
+    label: hasMatchingRules(assessment) ? windows[field].hours + ' h' : '降雨时段 ' + (index + 1),
+    reading: assessment.dynamicAssessment?.[field],
+  }))
 }
 
-function assessmentIndicators(assessment: Assessment): Indicators {
+function assessmentIndicators({ assessment, maps }: AssessmentPageSnapshot): Indicators {
+  const matchingRules = hasMatchingRules(assessment)
   const { staticAssessment, dynamicAssessment, comprehensiveAssessment, waterloggedAreaAssessment } = assessment
   const partitions = staticAssessment?.partitionResults
   const staticIndicator = (kind: StaticMapKind, grade: number | null | undefined, reason?: string | null, description?: string | null): Indicator =>
-    ({ grade: grade ?? null, text: grade == null ? '未判定' : STATIC_ZONE_DEFINITIONS[kind].levels[grade - 1], reason, description })
+    ({ grade: grade ?? null, text: grade == null ? '未判定' : (matchingRules ? staticPartitionName(kind, grade) : maps?.maps.find(map => map.kind === kind)?.levels[grade - 1] ?? `${grade} 级`), reason, description })
   const warningIndicator = (entry?: { warningGrade: number | null; description?: string | null; unavailableReason?: string | null } | null): Indicator =>
-    ({ grade: entry?.warningGrade ?? null, text: warningLabel(entry?.warningGrade ?? null), description: entry?.description, reason: entry?.unavailableReason })
+    ({ grade: entry?.warningGrade ?? null, text: warningLabel(entry?.warningGrade ?? null, matchingRules), description: entry?.description, reason: entry?.unavailableReason })
   const windows = rainWindows(assessment)
   const grades = windows.flatMap(({ reading }) => reading?.rainfallCondition == null ? [] : [reading.rainfallCondition])
   const rainfallGrade = grades.length ? Math.max(...grades) : null
   const minimum = comprehensiveAssessment?.monitoringComposite.minimumWarningGrade
   const composite = warningIndicator(comprehensiveAssessment?.monitoringComposite)
   if (composite.grade === null && minimum != null) {
-    composite.text = '未定 · 至少' + warningLabel(minimum)
+    composite.text = '未定 · 至少' + warningLabel(minimum, matchingRules)
     composite.partial = true
   }
   return {
@@ -59,10 +71,10 @@ function assessmentIndicators(assessment: Assessment): Indicators {
     hazard: staticIndicator('hazard', partitions?.staticHazard.grade, partitions?.staticHazard.unavailableReason, staticAssessment?.descriptions.staticHazard),
     rainfall: {
       grade: rainfallGrade,
-      text: rainfallGrade === null ? '未判定' : formatRainfallCondition(rainfallGrade),
+      text: rainfallGrade === null ? '未判定' : matchingRules ? formatRainfallCondition(rainfallGrade) : `${rainfallGrade} 档雨量条件`,
       partial: grades.length > 0 && grades.length < windows.length,
       reason: windows.filter(({ reading }) => reading?.rainfallCondition == null)
-        .map(({ hours, reading }) => hours + ' h ' + (reading?.unavailableReason || '缺少有效结果')).join('；'),
+        .map(({ label, reading }) => label + ' ' + (reading?.unavailableReason || '缺少有效结果')).join('；'),
     },
     borehole: warningIndicator(dynamicAssessment?.boreholeWaterLevel),
     inflow: warningIndicator(dynamicAssessment?.inflow),
@@ -134,11 +146,15 @@ function RuleMatrix({ title, rowNames, columnNames, cell, active }: {
   </table></div>
 }
 
-// 阈值本身来自业务常量，区间展示保留原来的开闭边界。
-function thresholdRanges(limits: readonly number[], descending = false) {
-  return Array.from({ length: limits.length + 1 }, (_, i) => i === 0 ? (descending ? '≥ ' : '< ') + limits[0]
-    : i === limits.length ? (descending ? '< ' : '≥ ') + limits[i - 1]
-      : '[' + (descending ? limits[i] + ', ' + limits[i - 1] : limits[i - 1] + ', ' + limits[i]) + ')')
+type GradeBoundary = { grade: number; minInclusive?: number; maxExclusive?: number }
+
+function thresholdRange(levels: readonly GradeBoundary[], index: number) {
+  const { minInclusive, maxExclusive } = levels[index]
+  const lower = minInclusive ?? levels[index + 1]?.maxExclusive
+  const upper = maxExclusive ?? levels[index + 1]?.minInclusive
+  if (lower === undefined) return '< ' + upper
+  if (upper === undefined) return '≥ ' + lower
+  return `[${lower}, ${upper})`
 }
 
 function StaticValue({ assessment, kind }: { assessment: Assessment; kind: StaticMapKind }) {
@@ -149,7 +165,7 @@ function StaticValue({ assessment, kind }: { assessment: Assessment; kind: Stati
     hazard: [partitions?.staticHazard.hazardIndex, '代表危险性指数', 4],
   } as const
   const [value, label, decimals] = values[kind]
-  return value == null ? null : <p>{label} {formatAssessmentValue(value, STATIC_ZONE_DEFINITIONS[kind].unit, decimals)}。</p>
+  return value == null ? null : <p>{label} {formatAssessmentValue(value, hasMatchingRules(assessment) ? STATIC_PARTITION_RULES[kind].unit : '', decimals)}。</p>
 }
 
 function CompositeEvidence({ assessment, rows }: { assessment: Assessment; rows: Indicators }) {
@@ -166,112 +182,133 @@ function RuleContent({ rule, assessment, rows }: { rule: RuleKey; assessment: As
   const parameters = staticAssessment?.ruleParameters
   const dynamicEvidence = indicator.description || indicator.reason
     ? <p>{[indicator.description, indicator.reason].filter(Boolean).join(' ')}</p> : <p>本次缺少有效判定依据。</p>
+  if (!hasMatchingRules(assessment)) return <>
+    <p>{HISTORICAL_RULE_NOTE}</p>{dynamicEvidence}
+    {rule === 'overall' && !overall?.matrixResult && <p>本次未执行乘积矩阵。</p>}
+  </>
+
   if (rule === 'richness' || rule === 'channel' || rule === 'hazard') {
-    const { levels, unit } = STATIC_ZONE_DEFINITIONS[rule]
+    const { levels, unit } = STATIC_PARTITION_RULES[rule]
     const weights = parameters?.hazardWeights
-    const { minHeight, maxHeight, splitHeight, multiplier, offset } = PROTECTION_FORMULA
+    const richnessLevels = STATIC_PARTITION_RULES.richness.levels
+    const channelLevels = STATIC_PARTITION_RULES.channel.levels
     return <>
-      {rule === 'richness' && <p>以工作面内有效面积加权的单位涌水量 q 查表。钻孔控制范围外的预测属于空间外推。</p>}
+      {rule === 'richness' && <p>{STATIC_PARTITION_RULES.richness.basis}{STATIC_PARTITION_RULES.richness.extrapolationNote}</p>}
       {rule === 'channel' && <>
-        <p>保护层余量 = 层间距 − 导水裂隙带高度 − 保护层系数 × 采高。局部煤厚作为采高，公式适用于 {minHeight}～{maxHeight} m。</p>
-        <p>导水裂隙带高度取裂采比 × 采高与经验高度中的较大值。采高 H &lt; {splitHeight} m 时，经验高度为 {multiplier}√H + {offset} m，其余为 {multiplier}H + {offset} m。</p>
+        <p>{FRACTURE_HEIGHT_RULE.marginFormula}局部煤厚作为采高。{fractureHeightApplicability()}</p>
+        <p>{fractureHeightBasis()}</p>
         <p>本次配置　裂采比 {parameters?.fractureMiningRatio ?? '—'}，保护层系数 {parameters?.protectionFactor ?? '—'}，层间距 {parameters?.spacingM == null ? '—' : parameters.spacingM + ' m'}。</p>
       </>}
       {rule === 'hazard' && <>
+        <p>{STATIC_PARTITION_RULES.hazard.basis}</p>
         {weights ? <>
-          <p>同一网格的危险性指数 = {weights.richness} × 富水性等级 + {weights.channel} × 导水通道等级。工作面代表等级按有效面积加权后的指数查表。</p>
-          <RuleMatrix title="富水性 / 导水通道" rowNames={STATIC_ZONE_DEFINITIONS.richness.levels} columnNames={STATIC_ZONE_DEFINITIONS.channel.levels}
+          <p>同一网格的危险性指数 = {weights.richness} × 富水性等级 + {weights.channel} × 导水通道等级。</p>
+          <RuleMatrix title="富水性 / 导水通道" rowNames={richnessLevels.map(level => level.name)} columnNames={channelLevels.map(level => level.name)}
             cell={(i, j) => {
-              const score = hazardIndexForGrades(i + 1, j + 1, weights.richness, weights.channel)
-              const grade = zoneGrade('hazard', score)
-              return { label: <>{Number(score.toPrecision(12))}<br />{levels[grade - 1]}</>, color: 'zone' + grade }
+              const score = staticHazardIndex(richnessLevels[i].grade, channelLevels[j].grade, weights.richness, weights.channel)
+              const grade = staticPartitionGrade('hazard', score)
+              return { label: <>{Number(score.toPrecision(12))}<br />{staticPartitionName('hazard', grade)}</>, color: 'zone' + grade }
             }} />
         </> : <p>本次快照无有效静态权重，无法展示对应评价矩阵。</p>}
       </>}
+      <p>{STATIC_REPRESENTATIVE_BASIS}</p>
       <StaticValue assessment={assessment} kind={rule} />
       {indicator.reason && <p>{indicator.reason}</p>}
       <RuleTable headers={['判定区间' + (unit && '（' + unit + '）'), '对应分区']}
-        rows={thresholdRanges(ZONE_THRESHOLDS[rule], rule === 'channel').map((range, i) => [range, <b className={'zone' + (i + 1)}>{levels[i]}</b>])}
-        selected={indicator.grade === null ? null : indicator.grade - 1} />
+        rows={levels.map(({ grade, name }, index) => [thresholdRange(levels, index), <b className={'zone' + grade}>{name}</b>])}
+        selected={levels.findIndex(level => level.grade === indicator.grade)} />
     </>
   }
   if (rule === 'rainfall') return <>
-    <p>各时段以研判时刻为截止时间，按既有雨强口径计算累计雨量。下表为累计雨量条件档位。</p>
-    {rainWindows(assessment).map(({ hours, reading }) => {
-      const limits = RAINFALL_THRESHOLDS[hours]
-      const grades = [0, ...limits.map(([, grade]) => grade)]
-      return <section key={hours}>
-        <h4>{hours} h · 累计雨量 {formatAssessmentValue(reading?.cumulativeRainfallMm ?? null, 'mm', 3)}</h4>
-        {reading?.unavailableReason && <p>{reading.unavailableReason}</p>}
-        <RuleTable headers={['累计雨量（mm）', '条件档位']}
-          rows={thresholdRanges(limits.map(([limit]) => limit)).map((range, i) =>
-            [range, <b className={'risk' + grades[i]}>{formatRainfallCondition(grades[i])}</b>])}
-          selected={reading?.rainfallCondition == null ? null : grades.indexOf(reading.rainfallCondition)} />
-      </section>
-    })}
+    <p>{rainfallBasis()}</p>
+    {rainWindows(assessment).map(({ window: { levels }, label, reading }) => <section key={label}>
+      <h4>{label} · {RAINFALL_RULE.metric} {formatAssessmentValue(reading?.cumulativeRainfallMm ?? null, RAINFALL_RULE.unit, 3)}</h4>
+      {reading?.unavailableReason && <p>{reading.unavailableReason}</p>}
+      <RuleTable headers={[`${RAINFALL_RULE.metric}（${RAINFALL_RULE.unit}）`, '条件档位']}
+        rows={levels.map(({ grade }, index) => [
+          thresholdRange(levels, index), <b className={'risk' + grade}>{formatRainfallCondition(grade)}</b>,
+        ])}
+        selected={levels.findIndex(level => level.grade === reading?.rainfallCondition)} />
+    </section>)}
   </>
-  if (rule === 'borehole') return <>
-    <p>24 h 降幅取两个截止时刻各自最近有效标高之差。此前 30 天基线至少需要 3 条有效观测，首末观测跨度至少 10 天。</p>
-    <p>历史最大变幅 = 最高标高 − 最低标高。当前绝对偏差 = |最新标高 − 历史均值|。两项条件须同时达到，取最高档。</p>
-    {dynamicEvidence}
-    <RuleTable headers={['当前绝对偏差', '24 h 降幅', '预警等级']} selected={indicator.grade}
-      rows={[
-        ['联合判据均未触发', '—', warningLabel(0)],
-        ...WATER_LEVEL_THRESHOLDS.map(([multiple, floor], i) => [
-          '> ' + multiple + ' × 历史最大变幅', '≥ ' + floor + ' m', <b className={'risk' + (i + 1)}>{warningLabel(i + 1)}</b>,
-        ]),
-      ]} />
-  </>
+  if (rule === 'borehole') {
+    const { levels, observationHours, selection, statistics, unit } = BOREHOLE_WATER_LEVEL_RULE
+    const noWarning = WARNING_LEVELS.none.grade
+    const matchedLevel = levels.findIndex(level => level.grade === indicator.grade)
+    return <>
+      <p>{selection}{boreholeWaterLevelBasis()}</p>
+      <p>{statistics}</p>
+      {dynamicEvidence}
+      <RuleTable headers={['当前绝对偏差', `${observationHours} h 降幅`, '预警等级']}
+        selected={indicator.grade === noWarning ? 0 : matchedLevel < 0 ? null : matchedLevel + 1}
+        rows={[
+          ['联合判据均未触发', '—', warningLabel(noWarning)],
+          ...levels.map(({ grade, deviationMustExceedRangeMultiple, minDropMInclusive }) => [
+            '> ' + deviationMustExceedRangeMultiple + ' × 历史最大变幅', `≥ ${minDropMInclusive} ${unit}`,
+            <b className={'risk' + grade}>{warningLabel(grade)}</b>,
+          ]),
+        ]} />
+    </>
+  }
   if (rule === 'inflow' || rule === 'drainage' || rule === 'distance') {
-    const values = rule === 'inflow' ? INFLOW_THRESHOLDS : rule === 'drainage' ? DRAINAGE_THRESHOLDS : DISTANCE_THRESHOLDS
-    const column = rule === 'inflow' ? '增幅（%）' : rule === 'drainage' ? '当日累计排水量（m³）' : '最短距离（m）'
-    const explanation = rule === 'inflow'
-      ? '取最近完整 24 小时累计涌水量与此前连续 7 天的历史日均量比较。增幅 =（观测期累计量 ÷ 基线日均量 − 1）× 100%。两期小时数据须完整且基线日均量大于零。'
-      : rule === 'drainage' ? '取北京时间当日零时至研判时刻的最新有效累计读数。'
-      : '取有效工作面边界与积水区之间的平面最短距离；相交或包含时距离为 0 m。'
+    const definition = rule === 'inflow' ? INFLOW_WARNING_RULE : rule === 'drainage' ? DRAINAGE_WARNING_RULE : WATERLOGGED_DISTANCE_RULE
+    const { metric, unit, levels } = definition
+    const explanation = 'basis' in definition ? definition.basis : inflowBasis()
     return <><p>{explanation}</p>
       {dynamicEvidence}
-      <RuleTable headers={[column, '预警等级']} selected={indicator.grade}
-        rows={thresholdRanges(values, rule === 'distance').map((range, i) => [range, <b className={'risk' + i}>{warningLabel(i)}</b>])} />
+      <RuleTable headers={[`${metric}（${unit}）`, '预警等级']} selected={levels.findIndex(level => level.grade === indicator.grade)}
+        rows={levels.map(({ grade }, index) => [thresholdRange(levels, index), <b className={'risk' + grade}>{warningLabel(grade)}</b>])} />
     </>
   }
   if (rule === 'composite') {
     const waterLevel = dynamicAssessment?.boreholeWaterLevel.warningGrade
     const inflow = dynamicAssessment?.inflow.warningGrade
-    const axis = WARNING_NAMES.map((_, grade) => warningLabel(grade))
+    const axis = Object.values(WARNING_LEVELS)
+    const labels = axis.map(({ grade }) => warningLabel(grade))
     return <>
       <CompositeEvidence assessment={assessment} rows={rows} />
-      <p>任一项红色即可确认红色。缺少一项时，其他条件最多支持可确认的等级下限。</p>
-      <RuleMatrix title="水位 / 涌水" rowNames={axis} columnNames={axis} active={waterLevel != null && inflow != null ? [waterLevel, inflow] : undefined}
+      <p>{monitoringCompositeBasis()}</p>
+      <RuleMatrix title="水位 / 涌水" rowNames={labels} columnNames={labels}
+        active={waterLevel != null && inflow != null ? [
+          axis.findIndex(level => level.grade === waterLevel), axis.findIndex(level => level.grade === inflow),
+        ] : undefined}
         cell={(i, j) => {
-          const grade = monitoringCompositeForGrades(i, j).warningGrade
+          const grade = monitoringCompositeForGrades(axis[i].grade, axis[j].grade).warningGrade
           return { label: warningLabel(grade), color: 'risk' + grade }
         }} />
     </>
   }
   const matrix = overall?.matrixResult
-  const matrixAxis = [1, 2, 3, 4].map(level => level + ' 级')
+  const emergencies = Object.values(EMERGENCY_RULES)
+  const emergencyConditions = emergencyRuleBasis()
+  const waterSourceLevels = WATER_SOURCE_RULE.levelsThousandths.map(level => ({
+    grade: level.grade,
+    minInclusive: 'minInclusive' in level ? level.minInclusive / WATER_SOURCE_RULE.scale : undefined,
+  }))
+  const channelGrades = [...new Set(STATIC_PARTITION_RULES.channel.levels.map(level => staticAssessmentScore(level.grade)!))]
   return <>
     <p>{overall?.description ?? assessment.unavailableReason ?? '本次无法确定综合预警。'}</p>
     <h4>紧急规则</h4>
-    <p>按 R1、R2、R3 顺次检查，首个确认触发的规则判红。顶板预警和通道档位均按静态 1–5 级换算为 max(1, 原等级 − 1)。</p>
-    <RuleTable headers={['规则', '触发条件']} selected={overall?.emergencyRuleId ? ['R1', 'R2', 'R3'].indexOf(overall.emergencyRuleId) : null}
-      rows={[
-        ['R1', '监测复合预警、顶板预警、涌水增幅预警任一项为红色。'],
-        ['R2', '监测复合预警、积水区距离预警、顶板预警均为橙色。'],
-        ['R3', '监测复合预警为橙色，且积水区距离或顶板预警达到橙色及以上。复合仅能确认橙色下限时，须由距离预警达到橙色及以上触发。'],
-      ]} />
+    <p>按 {emergencies.map(({ id }) => id).join('、')} 顺次检查，采用首个确认触发的规则。{staticScoreBasis()}</p>
+    <RuleTable headers={['规则', '触发条件']} selected={emergencies.findIndex(rule => rule.id === overall?.emergencyRuleId)}
+      rows={emergencies.map(({ id, name, warningGrade }) => [id + ' · ' + name, `${emergencyConditions[id]}触发后判为${warningLabel(warningGrade)}。`])} />
     {!!overall?.uncheckedRules.length && <p>未完整核查 {overall.uncheckedRules.join('、')}。</p>}
     <h4>水源危险性等级</h4>
-    <p>{WATER_SOURCE_FORMULA}。C1、C3 按静态等级换算，C4、C5 使用原预警档位（含 0）。</p>
-    <RuleTable headers={['水源指数 S1', '水源危险性等级']} selected={matrix ? matrix.waterSourceLevel - 1 : null}
-      rows={thresholdRanges(WATER_SOURCE_THRESHOLDS_THOUSANDTHS.map(value => value / 1000)).map((range, i) => [range, matrixAxis[i]])} />
-    <h4>水源 × 通道乘积矩阵</h4>
-    <p>风险评分 ≤ {MATRIX_SCORE_THRESHOLDS[0]} 为蓝色，&gt; {MATRIX_SCORE_THRESHOLDS[0]} 且 ≤ {MATRIX_SCORE_THRESHOLDS[1]} 为橙色，&gt; {MATRIX_SCORE_THRESHOLDS[1]} 为红色。</p>
-    <RuleMatrix title="水源 / 通道" rowNames={matrixAxis} columnNames={matrixAxis}
-      active={matrix ? [matrix.waterSourceLevel - 1, matrix.scores.C6 - 1] : undefined}
+    <p>{waterSourceFormula()}。{WATER_SOURCE_RULE.inputBasis}</p>
+    <RuleTable headers={[`水源指数 ${WATER_SOURCE_RULE.index}`, '水源危险性等级']}
+      selected={waterSourceLevels.findIndex(level => level.grade === matrix?.waterSourceLevel)}
+      rows={waterSourceLevels.map(({ grade }, index) => [thresholdRange(waterSourceLevels, index), grade + ' 级'])} />
+    <h4>{PRODUCT_MATRIX_RULE.name}</h4>
+    <p>{PRODUCT_MATRIX_RULE.basis}风险评分 {PRODUCT_MATRIX_RULE.levels.map((level, index, levels) => {
+      const previous = levels[index - 1]
+      const lower = previous && 'maxInclusive' in previous ? '> ' + previous.maxInclusive : ''
+      const upper = 'maxInclusive' in level ? '≤ ' + level.maxInclusive : ''
+      return [lower, upper].filter(Boolean).join(' 且 ') + ' 为' + warningLabel(level.grade)
+    }).join('，')}。</p>
+    <RuleMatrix title="水源 / 通道" rowNames={waterSourceLevels.map(level => level.grade + ' 级')} columnNames={channelGrades.map(grade => grade + ' 级')}
+      active={matrix ? [waterSourceLevels.findIndex(level => level.grade === matrix.waterSourceLevel), channelGrades.indexOf(matrix.scores.C6)] : undefined}
       cell={(i, j) => {
-        const score = (i + 1) * (j + 1)
+        const score = productRiskScore(waterSourceLevels[i].grade, channelGrades[j])
         const grade = matrixWarningGrade(score)
         return { label: <>{score} 分<br />{warningLabel(grade)}</>, color: 'risk' + grade }
       }} />
@@ -294,7 +331,8 @@ export function ResultPage({ snapshot, receipt, back, signal }: {
   useEffect(() => {
     if (activeRule && !dialog.current?.open) dialog.current?.showModal()
   }, [activeRule])
-  const rows = assessmentIndicators(assessment)
+  const rows = assessmentIndicators(snapshot)
+  const matchingRules = hasMatchingRules(assessment)
   const currentMap = maps?.maps.find(map => map.kind === selectedMap)
   const title = assessment.workfaceCode + ' 工作面顶板水害研判'
   const timestamp = assessment.assessmentTime ? assessment.assessmentTime + '（北京时间）' : '无研判时间'
@@ -307,7 +345,8 @@ export function ResultPage({ snapshot, receipt, back, signal }: {
     setExportError('')
     try {
       const checked = await readSnapshot(receipt, signal)
-      if (!('assessment' in checked) || !reportArticle.current || checked.assessment.assessmentTime !== assessment.assessmentTime)
+      if (!('assessment' in checked) || !reportArticle.current || checked.assessment.assessmentTime !== assessment.assessmentTime ||
+        checked.assessment.sources.rulesRevision !== sources.rulesRevision)
         throw Error('报告引用不匹配')
       signal.throwIfAborted()
       await exportAssessmentReport(reportArticle.current, checked, shouldPrint, signal)
@@ -351,7 +390,7 @@ export function ResultPage({ snapshot, receipt, back, signal }: {
           <section className="panel"><div className="sectionTitle"><h3>动态评估</h3></div>
             <GradeTable keys={DYNAMIC_KEYS} rows={rows} title="动态指标" open={setActiveRule} />
           </section>
-          <p className="assessmentNote">{assessment.unavailableReason || TRIAL_NOTE}</p>
+          <p className="assessmentNote">{assessment.unavailableReason || (matchingRules ? STATIC_TRIAL_NOTE : HISTORICAL_RULE_NOTE)}</p>
         </div>
       </div>
     </div>
@@ -365,14 +404,14 @@ export function ResultPage({ snapshot, receipt, back, signal }: {
         <CompositeEvidence assessment={assessment} rows={rows} />
         <p>{rows.distance.description || rows.distance.reason || '最近积水区与最短距离未确定。'}</p>
         {matrix && <>
-          <p>{WATER_SOURCE_FORMULA}</p>
+          {matchingRules && <p>{waterSourceFormula()}</p>}
           <RuleTable headers={['评分指标', '分项等级', '评分', '用途']}
-            rows={matrixScoreRows(assessment, matrix.scores).map(row => [row.title, row.gradeText, row.score, row.role])} />
+            rows={matrixScoreRows(assessment, matrix.scores, matchingRules).map(row => [row.title, row.gradeText, row.score, row.role])} />
         </>}
         {!!overall?.uncheckedRules.length && <p>未完整核查 {overall.uncheckedRules.join('、')}。</p>}
         {!!overall?.missingIndicators.length && <p className="err">综合判定缺项。{overall.missingIndicators.map(({ id, unavailableReason }) =>
           ASSESSMENT_SCORE_NAMES[id] + ' · ' + unavailableReason).join('；')}。</p>}
-        <p>{TRIAL_NOTE}</p>
+        <p>{matchingRules ? STATIC_TRIAL_NOTE : HISTORICAL_RULE_NOTE}</p>
 
         <h3>二、静态评估</h3>
         <GradeTable keys={STATIC_KEYS} rows={rows} title="静态指标" open={setActiveRule} />
@@ -392,15 +431,16 @@ export function ResultPage({ snapshot, receipt, back, signal }: {
         <GradeTable keys={DYNAMIC_KEYS} rows={rows} title="动态指标" open={setActiveRule} />
         {DYNAMIC_KEYS.map(key => <section className="reportSection" key={key}>
           <h4>{RULE_TITLES[key]}<button className="link" data-rule={key} onClick={() => setActiveRule(key)}>判定规则</button></h4>
-          {key === 'rainfall' ? rainWindows(assessment).map(({ hours, reading }) => <p key={hours}><strong>{hours} h</strong>{'　'}
+          {key === 'rainfall' ? rainWindows(assessment).map(({ label, reading }) => <p key={label}><strong>{label}</strong>{'　'}
             {reading?.description || (reading?.cumulativeRainfallMm != null
-              ? formatAssessmentValue(reading.cumulativeRainfallMm, 'mm', 3) : '未判定')}
+              ? formatAssessmentValue(reading.cumulativeRainfallMm, matchingRules ? RAINFALL_RULE.unit : '', 3) : '未判定')}
             {reading?.unavailableReason && ' ' + reading.unavailableReason}
           </p>) : <p>{[rows[key].description, rows[key].reason].filter(Boolean).join(' ') || '本次无有效评估数据。'}</p>}
         </section>)}
 
         <h3>四、数据来源</h3>
         <p>静态空间资料　{sources.spatialFileNames.join('、') || '本次未取得'}</p>
+        <p>规则版本　{sources.rulesRevision ?? '未记录'}</p>
         <p>矿井配置版本　{sources.configurationRevision ?? '未取得'}</p>
         <p>动态监测　{sources.monitoringSystem === 'control-platform' ? '智能一体化管控平台。' : ''}
           {sources.hasMonitoringRequests

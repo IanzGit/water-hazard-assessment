@@ -1,105 +1,70 @@
+import type { ScoreId, ComprehensiveAssessmentResult } from '../../contracts.ts'
 import {
-  MATRIX_SCORE_IDS, WARNING_NAMES, WATER_SOURCE_WEIGHTS_THOUSANDTHS,
-  DISTANCE_THRESHOLDS, WATER_SOURCE_THRESHOLDS_THOUSANDTHS, matrixWarningGrade, monitoringCompositeForGrades,
-  type ScoreId, type Rule, type ComprehensiveAssessmentResult,
-} from '../../contracts.ts'
+  ASSESSMENT_SCORE_NAMES, EMERGENCY_RULES, INFLOW_WARNING_RULE, MATRIX_SCORE_IDS, WATER_SOURCE_RULE, WARNING_LEVELS,
+  assessRiskMatrix, checkEmergencyRules, matrixWarningGrade, monitoringCompositeForGrades, staticAssessmentScore, warningGradeName,
+} from './assessment-rules.ts'
 
 type AssessmentInput = { grade: number | null; unavailableReason?: string | null }
 type ComprehensiveAssessmentInputs = Record<ScoreId, AssessmentInput> & { inflow: AssessmentInput & { increasePercent: number | null } }
-type RuleCheck = boolean | undefined
-
-export function distanceWarningGrade(distanceM: number): number {
-  return DISTANCE_THRESHOLDS.filter(limit => distanceM < limit).length
-}
-
-const staticScore = (grade: number | null) => grade === null ? null : Math.max(1, grade - 1)
-export const waterSourceLevelOf = (scoreThousandths: number): number => 1 + WATER_SOURCE_THRESHOLDS_THOUSANDTHS.filter(q => scoreThousandths >= q).length
-export { matrixWarningGrade } from '../../contracts.ts'
-
-const matches = (grade: number | null, condition: (grade: number) => boolean): RuleCheck =>
-  grade === null ? undefined : condition(grade)
-const all = (...values: RuleCheck[]): RuleCheck => values.includes(false) ? false : values.includes(undefined) ? undefined : true
-const any = (...values: RuleCheck[]): RuleCheck => values.includes(true) ? true : values.includes(undefined) ? undefined : false
-const isRed = (grade: number) => grade === 4
-const isOrange = (grade: number) => grade === 3
-const atLeastOrange = (grade: number) => grade >= 3
-
 export function assessComprehensive(inputs: ComprehensiveAssessmentInputs): ComprehensiveAssessmentResult {
-  const richnessScore = staticScore(inputs.C1.grade)
-  const roofWarningGrade = staticScore(inputs.C3.grade)
+  const richnessScore = staticAssessmentScore(inputs.C1.grade)
+  const roofWarningGrade = staticAssessmentScore(inputs.C3.grade)
   const boreholeGrade = inputs.C4.grade
   const distanceWarningLevel = inputs.C5.grade
-  const channelLevel = staticScore(inputs.C6.grade)
+  const channelLevel = staticAssessmentScore(inputs.C6.grade)
   const { warningGrade: compositeWarningGrade, minimumWarningGrade: compositeMinimumGrade } = monitoringCompositeForGrades(inputs.C4.grade, inputs.inflow.grade)
 
-  const isInflowRed = matches(inputs.inflow.grade, isRed)
-  const isCompositeRed = matches(compositeWarningGrade, isRed)
-  const isRoofRed = matches(roofWarningGrade, isRed)
-  const isCompositeOrange = matches(compositeWarningGrade, isOrange)
-  const isDistanceAtLeastOrange = matches(distanceWarningLevel, atLeastOrange)
-  const isRoofAtLeastOrange = matches(roofWarningGrade, atLeastOrange)
-  const isR3DistanceTriggered = all(compositeMinimumGrade === 3 ? true : isCompositeOrange, isDistanceAtLeastOrange)
-  const isR3RoofTriggered = all(isCompositeOrange, isRoofAtLeastOrange)
-  const checks: { rule: Rule; triggered: RuleCheck }[] = [
-    { rule: 'R1', triggered: any(isCompositeRed, isRoofRed, isInflowRed) },
-    { rule: 'R2', triggered: all(isCompositeOrange, matches(distanceWarningLevel, isOrange), matches(roofWarningGrade, isOrange)) },
-    { rule: 'R3', triggered: any(isR3DistanceTriggered, isR3RoofTriggered) },
-  ]
-  const emergencyRuleId = checks.find(check => check.triggered === true)?.rule ?? null
+  const { checks, compositeMatchesR1, roofMatchesR1, inflowMatchesR1, distanceTriggersR3, roofTriggersR3 } =
+    checkEmergencyRules(compositeWarningGrade, compositeMinimumGrade, distanceWarningLevel, roofWarningGrade, inputs.inflow.grade)
+  const emergency = checks.find(check => check.triggered === true)?.rule
+  const emergencyRuleId = emergency?.id ?? null
 
-  let matrixResult: ComprehensiveAssessmentResult['matrixResult'] = null
-  if (emergencyRuleId === null && richnessScore !== null && roofWarningGrade !== null && boreholeGrade !== null &&
-      distanceWarningLevel !== null && channelLevel !== null) {
-    const weights = WATER_SOURCE_WEIGHTS_THOUSANDTHS
-    const scoreThousandths = richnessScore * weights.C1 + roofWarningGrade * weights.C3 +
-      boreholeGrade * weights.C4 + distanceWarningLevel * weights.C5
-    const waterSourceLevel = waterSourceLevelOf(scoreThousandths)
-    matrixResult = {
-      scores: { C1: richnessScore, C3: roofWarningGrade, C4: boreholeGrade, C5: distanceWarningLevel, C6: channelLevel },
-      waterSourceIndex: scoreThousandths / 1000, // S1 水源危险性指数，换算为实际权重对应的小数值。
-      waterSourceLevel, // S1 所在的水源档位。
-      comprehensiveRiskScore: waterSourceLevel * channelLevel, // 查综合预警等级表所用的乘积分数。
-    }
-  }
+  const matrixResult = !emergency && richnessScore !== null && roofWarningGrade !== null && boreholeGrade !== null &&
+    distanceWarningLevel !== null && channelLevel !== null
+    ? assessRiskMatrix({ C1: richnessScore, C3: roofWarningGrade, C4: boreholeGrade, C5: distanceWarningLevel, C6: channelLevel })
+    : null
 
   const missingIndicators = [...MATRIX_SCORE_IDS, 'inflow' as const]
     .filter(id => inputs[id].grade === null)
     .map(id => ({ id, unavailableReason: inputs[id].unavailableReason ?? '缺少有效等级' }))
-  const uncheckedRules = checks.filter(check => check.triggered === undefined).map(check => check.rule)
+  const uncheckedRules = checks.filter(check => check.triggered === undefined).map(check => check.rule.id)
   const method = emergencyRuleId ? 'emergency' : matrixResult ? 'matrix' : 'unavailable'
-  const warningGrade = emergencyRuleId ? 4 : matrixResult ? matrixWarningGrade(matrixResult.comprehensiveRiskScore) : null
+  const warningGrade = emergency ? emergency.warningGrade : matrixResult ? matrixWarningGrade(matrixResult.comprehensiveRiskScore) : null
   const warningConclusion = warningGrade === null
     ? '本次工作面顶板水害综合预警等级无法确定，需结合缺项数据进一步研判。'
-    : `判定该工作面顶板水害综合预警等级为${WARNING_NAMES[warningGrade]}。`
+    : `判定该工作面顶板水害综合预警等级为${warningGradeName(warningGrade)}。`
   let description: string
-  if (emergencyRuleId) {
+  if (emergency) {
+    const matchGradeName = warningGradeName(emergency.matchGrade)
     let evidence: string
     if (emergencyRuleId === 'R1') {
       const triggers = [
-        isCompositeRed && '监测复合预警达到红色',
-        isRoofRed && `静态危险性 ${inputs.C3.grade} 级换算后的顶板预警达到红色`,
-        isInflowRed && (inputs.inflow.increasePercent === null ? '涌水量增幅预警达到红色' :
-          `涌水量增幅为 ${inputs.inflow.increasePercent}%，达到红色预警条件`),
+        compositeMatchesR1 && `监测复合预警达到${matchGradeName}`,
+        roofMatchesR1 && `静态危险性 ${inputs.C3.grade} 级换算后的顶板预警达到${matchGradeName}`,
+        inflowMatchesR1 && (inputs.inflow.increasePercent === null ? `涌水量增幅预警达到${matchGradeName}` :
+          `涌水量增幅为 ${inputs.inflow.increasePercent}${INFLOW_WARNING_RULE.unit}，达到${matchGradeName}条件`),
       ].filter(Boolean).join('、')
       evidence = `综合工作面顶板静态危险性及动态监测成果，${triggers}`
     } else if (emergencyRuleId === 'R2') {
-      evidence = '监测复合预警、积水区距离预警及顶板预警均达到橙色'
+      evidence = `监测复合预警、积水区距离预警及顶板预警均达到${matchGradeName}`
     } else {
       const triggers = [
-        compositeMinimumGrade === 3 ? '监测复合等级未确定，至少为橙色' : '监测复合预警达到橙色',
-        isR3DistanceTriggered && `积水区距离预警达到${distanceWarningLevel === 3 ? '橙色' : '红色'}`,
-        isR3RoofTriggered && `顶板预警达到${roofWarningGrade === 3 ? '橙色' : '红色'}`,
+        compositeMinimumGrade === EMERGENCY_RULES.R3.matchGrade ? `监测复合等级未确定，至少为${matchGradeName}` : `监测复合预警达到${matchGradeName}`,
+        distanceTriggersR3 && distanceWarningLevel !== null && `积水区距离预警达到${warningGradeName(distanceWarningLevel)}`,
+        roofTriggersR3 && roofWarningGrade !== null && `顶板预警达到${warningGradeName(roofWarningGrade)}`,
       ].filter(Boolean).join('，')
       evidence = `结合监测复合预警、积水区距离及顶板危险性分析，${triggers}`
     }
     description = `${evidence}，满足紧急预警规则 ${emergencyRuleId}，${warningConclusion}本次不再执行乘积矩阵计算。`
   } else if (matrixResult) {
     const { waterSourceIndex, waterSourceLevel, scores, comprehensiveRiskScore } = matrixResult
-    description = '综合工作面富水性、静态危险性、长观孔水位及积水区距离四项指标，' +
-      `计算水源危险性指数 S1 为 ${waterSourceIndex.toFixed(3)}，水源危险性等级为 ${waterSourceLevel} 级。` +
+    const waterSourceNames = Object.keys(WATER_SOURCE_RULE.weightsThousandths)
+      .map(id => ASSESSMENT_SCORE_NAMES[id as keyof typeof WATER_SOURCE_RULE.weightsThousandths])
+    description = `综合工作面${waterSourceNames.slice(0, -1).join('、')}及${waterSourceNames.at(-1)}四项指标，` +
+      `计算水源危险性指数 S1 为 ${waterSourceIndex.toFixed(WATER_SOURCE_RULE.decimals)}，水源危险性等级为 ${waterSourceLevel} 级。` +
       `结合导水通道等级 ${scores.C6} 级，得到综合风险评分 ${comprehensiveRiskScore} 分，${warningConclusion}`
   } else {
-    description = '根据当前已获得的静态分析及动态监测成果，尚无充分依据确认紧急红色预警，且部分综合评分指标缺失，' +
+    description = `根据当前已获得的静态分析及动态监测成果，尚无充分依据确认紧急${WARNING_LEVELS.red.name}，且部分综合评分指标缺失，` +
       '无法完成乘积矩阵评估。' + warningConclusion
   }
 

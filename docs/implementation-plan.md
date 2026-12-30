@@ -188,8 +188,9 @@ workfaces:
 - 按 [Q135](requirements.md#综合成果交付修订)，评分表从同次静态、动态及积水区分项读取原始等级，计算和显示公式、评分用途共用 `contracts.ts` 的整数千分权重。综合结论和缺项信息由正文、概览和报告复用。
 - `missingIndicators` 每项含编号 `id` 和 `unavailableReason`，`uncheckedRules` 列出未能完整核查的紧急规则，`description` 供展示判定依据。
 - `RoofWaterAssessmentResult` 有 `mineId`、`mineName`、`workfaceCode`、`assessmentTime`、`assessmentScope`、`assessmentStatus`、`unavailableReason`，以及 `staticAssessment`、`dynamicAssessment`、`waterloggedAreaAssessment`、`comprehensiveAssessment`、`sources`。
+- `sources.rulesRevision` 是本次业务判据版本，由[规则模块](../src/services/roof-water-warning/assessment-rules.ts)提供。仅在页面能核对该版本时展示对应判据。离线 HTML 固化导出时的规则正文。
 - `sources.configurationRevision` 是本次配置版本，`spatialFiles` 含实际读取的文件名及 SHA-256，`monitoringSources` 含授权的平台、来源工具及请求。每个请求保留动作、路径、参数（含实际测点 ID 或统计区间）和完整性标志。`hasMonitoringRequests` 只记录是否发起过监测请求，获取到的有效值和缺项由动态分项表达。撤权时仅保留请求是否发起的事实，监测结果和技术来源记录按现行权限处理。Host 根据快照中的监测来源在读取结果和图件时复核地质工具权限。
-- `RoofWarningToolResult` 为 `assessment`、`answer`、`session`、`roofMaps`、`receipt`。聊天图件交付失败时，提示写入 `answer`。工具的 `coalWaterHazard` 和 `waterWorkspace` 事件元数据继续用于聊天图件和页面回执匹配。服务端研判快照保留 `job`、`session`、`assessment`、`maps` 和完整研判来源。Host 校验权限后，研判页面响应的 `assessment.sources` 仅含 `configurationRevision`、`spatialFileNames` 和 `hasMonitoringRequests`，供显示和报告导出。
+- `RoofWarningToolResult` 为 `assessment`、`answer`、`session`、`roofMaps`、`receipt`。聊天图件交付失败时，提示写入 `answer`。工具的 `coalWaterHazard` 和 `waterWorkspace` 事件元数据继续用于聊天图件和页面回执匹配。服务端研判快照保留 `job`、`session`、`assessment`、`maps` 和完整研判来源。Host 校验权限后，研判页面响应的 `assessment.sources` 含 `rulesRevision`、`configurationRevision`、`spatialFileNames`、`monitoringSystem` 和 `hasMonitoringRequests`，供显示和报告导出。
 - 实时查询快照含 `job`、`fetchedAt` 和 `readings`，逐条记录点号、单位、采集时间、数值和状态。历史快照另含统一 `unit`，点号使用 `job.code`，每条仅有 `time`、`value` 和 `status`。无历史记录时仍交付已获单位。Host 每页最多交付 2000 条，页面核对请求、总数和偏移。监测工具的 `receipt`、`summary`、`source` 同时用于返回和 DSH 任务保存，聊天渲染只用摘要。
 
 静态分项原先重复的 `kind/title/unit/levels` 由固定定义提供。移除独立的 `static.sources`、`spatialSources` 和可由请求记录还原的 `apis`、`data_access`、`pointIds`。原 `evidence` 中的复核数值和时间改用具名字段，文字仍用于正文和报告。页面快照去掉重复的聊天正文、聊天图件票据、图件发送告警和自身回执。

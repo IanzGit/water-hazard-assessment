@@ -1,4 +1,9 @@
-export const WARNING_NAMES = ['未触发预警', '蓝色', '黄色', '橙色', '红色']
+import {
+  ASSESSMENT_SCORE_NAMES, BOREHOLE_WATER_LEVEL_RULE, DRAINAGE_WARNING_RULE, INFLOW_WARNING_RULE, MATRIX_SCORE_IDS,
+  RAINFALL_RULE, STATIC_PARTITION_RULES, WATER_SOURCE_RULE, rainfallConditionName, staticPartitionName, warningGradeName,
+  type EMERGENCY_RULES, type matrixWarningGrade,
+} from './services/roof-water-warning/assessment-rules.ts'
+
 export const WORKFACE_CODE_PATTERN = /^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$/
 export const MINE_ID_PATTERN = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/
 export const STATIC_DATA_SOURCE_DIR = 'src/services/roof-water-warning/data'
@@ -16,16 +21,7 @@ export function getCurrentTime(): number {
   return Date.parse('2026-11-17')
 }
 
-// 插件入口的兼容导出与监测指标共用。
 export type MonitoringMetric = 'rainfall' | 'inflow' | 'drainage' | 'borehole'
-export type MonitoringPointConfig = {
-  metric: MonitoringMetric
-  pointId: number
-  code: string
-  name: string
-  valueTypeId: number
-  unit: string
-}
 
 export type XY = [easting: number, northing: number]
 export type GridLayout = { origin: XY; step: XY; columns: number; rows: number }
@@ -89,6 +85,7 @@ export type AssessmentPageSnapshot = Omit<AssessmentSnapshot, 'assessment'> & {
   assessment: Omit<RoofWaterAssessmentResult, 'sources'> & {
     sources: {
       configurationRevision: string | null
+      rulesRevision?: string | null
       spatialFileNames: string[]
       hasMonitoringRequests: boolean
       monitoringSystem?: MonitoringSource['system'] | null
@@ -134,52 +131,6 @@ export function matchesWorkspaceTask(left: WorkspaceTaskRequest, right: Workspac
     left.end === right.end &&
     left.interval === right.interval
   )
-}
-
-export const STATIC_ZONE_DEFINITIONS = {
-  richness: { title: '富水性', unit: 'L/(s·m)', levels: ['弱富水区', '较弱富水区', '一般富水区', '较强富水区', '富水区'] },
-  channel: { title: '导水通道', unit: 'm', levels: ['无导通', '弱导通', '中等导通', '强导通', '极强导通'] },
-  hazard: { title: '静态危险性', unit: '', levels: ['相对安全区', '较安全区', '过渡区', '较危险区', '危险区'] },
-}
-
-// 业务计算和规则表共用边界。通道和距离按严格小于升档，其余数值区间含下限。
-export const ZONE_THRESHOLDS = {
-  richness: [0.0906, 0.1112, 0.1319, 0.1526],
-  channel: [15, 10, 5, 0],
-  hazard: [1.5, 2.5, 3.5, 4.5],
-} as const
-export const DISTANCE_THRESHOLDS = [120, 90, 60, 30] as const
-export const INFLOW_THRESHOLDS = [30, 50, 80, 100] as const
-export const DRAINAGE_THRESHOLDS = [22584, 47186, 71788, 96390] as const
-export const RAINFALL_THRESHOLDS = { 3: [[50, 3], [100, 4]], 6: [[50, 2]], 12: [[50, 1]] } as const
-export const WATER_LEVEL_THRESHOLDS = [[0.7, 0.1], [0.9, 0.2], [1.5, 0.3], [2, 0.5]] as const
-export const WATER_SOURCE_THRESHOLDS_THOUSANDTHS = [633, 1055, 1477] as const
-export const MATRIX_SCORE_THRESHOLDS = [4, 12] as const
-export const PROTECTION_FORMULA = { minHeight: 1, maxHeight: 10, splitHeight: 3, multiplier: 20, offset: 10 } as const
-
-export function zoneGrade(kind: StaticMapKind, value: number) {
-  return 1 + ZONE_THRESHOLDS[kind].filter(limit => kind === 'channel' ? value < limit : value >= limit).length
-}
-
-export function hazardIndexForGrades(richnessGrade: number, channelGrade: number, richnessWeight: number, channelWeight: number) {
-  return richnessWeight * richnessGrade + channelWeight * channelGrade
-}
-
-export function matrixWarningGrade(score: number): 1 | 3 | 4 {
-  return score <= MATRIX_SCORE_THRESHOLDS[0] ? 1 : score <= MATRIX_SCORE_THRESHOLDS[1] ? 3 : 4
-}
-
-export function monitoringCompositeForGrades(waterLevel: number | null, inflow: number | null): MonitoringComposite {
-  const grades = [waterLevel, inflow]
-  const hasMissingGrade = grades.includes(null)
-  const orangeCount = grades.filter(grade => grade === 3).length
-  const yellowCount = grades.filter(grade => grade === 2).length
-  const isConfirmedRed = grades.includes(4) || orangeCount === 2
-  const minimumGrade = orangeCount || yellowCount === 2 ? 3 : yellowCount ? 2 : 0
-  return {
-    warningGrade: isConfirmedRed ? 4 : hasMissingGrade ? null : minimumGrade,
-    minimumWarningGrade: !isConfirmedRed && hasMissingGrade && minimumGrade > 0 ? minimumGrade : null,
-  }
 }
 
 type StaticPartition = {
@@ -254,15 +205,15 @@ export type DynamicAssessmentResult = {
   }
 }
 
-export type ScoreId = 'C1' | 'C3' | 'C4' | 'C5' | 'C6'
-export type Rule = 'R1' | 'R2' | 'R3'
+export type ScoreId = (typeof MATRIX_SCORE_IDS)[number]
+export type Rule = keyof typeof EMERGENCY_RULES
 export type MonitoringComposite = {
   warningGrade: number | null
   minimumWarningGrade: number | null
 }
 export type ComprehensiveAssessmentResult = {
   method: 'emergency' | 'matrix' | 'unavailable'
-  warningGrade: 1 | 3 | 4 | null
+  warningGrade: ReturnType<typeof matrixWarningGrade> | (typeof EMERGENCY_RULES)[Rule]['warningGrade'] | null
   monitoringComposite: MonitoringComposite
   emergencyRuleId: Rule | null
   matrixResult: {
@@ -276,14 +227,6 @@ export type ComprehensiveAssessmentResult = {
   description: string
 }
 
-export const ASSESSMENT_SCORE_NAMES = {
-  C1: '富水性', C3: '静态危险性', C4: '长观孔水位', C5: '积水区距离', C6: '导水通道', inflow: '涌水量增幅',
-}
-export const MATRIX_SCORE_IDS: readonly ScoreId[] = ['C1', 'C3', 'C4', 'C5', 'C6']
-// 计算和水源评分用途说明使用同一组整数千分权重。
-export const WATER_SOURCE_WEIGHTS_THOUSANDTHS = { C1: 67, C3: 144, C4: 67, C5: 144 } as const
-export const WATER_SOURCE_FORMULA = 'S1 = ' + Object.entries(WATER_SOURCE_WEIGHTS_THOUSANDTHS)
-  .map(([id, weight]) => `${(weight / 1000).toFixed(3)}×${id}`).join(' + ')
 export type RoofWarningArgs = {
   workface: string; mine?: string; scope?: 'full' | 'static' | 'dynamic'; assessment_time?: string
 }
@@ -309,6 +252,7 @@ export type RoofWaterAssessmentResult = {
   comprehensiveAssessment: ComprehensiveAssessmentResult | null
   sources: {
     configurationRevision: string | null
+    rulesRevision?: string // 新结果写入，早期保存的结果可能没有此字段。
     spatialFiles: SpatialFileSource[]
     hasMonitoringRequests: boolean
     monitoringSources: MonitoringSource | null
@@ -323,47 +267,57 @@ export function formatAssessmentValue(value: number | null, unit: string, decima
 }
 
 export function formatWarningGrade(grade: number | null) {
-  return grade === null ? ASSESSMENT_MISSING_VALUE : WARNING_NAMES[grade]
+  return grade === null ? ASSESSMENT_MISSING_VALUE : warningGradeName(grade)
 }
 
 export function formatRainfallCondition(condition: number | null) {
-  return condition === null ? ASSESSMENT_MISSING_VALUE : condition === 0 ? '未达雨量阈值' : WARNING_NAMES[condition] + '雨量条件'
+  return condition === null ? ASSESSMENT_MISSING_VALUE : rainfallConditionName(condition)
 }
 
 export function formatMonitoringComposite({ warningGrade, minimumWarningGrade }: MonitoringComposite) {
   if (warningGrade !== null) return formatWarningGrade(warningGrade)
-  return minimumWarningGrade === null ? '等级未确定' : '等级未确定，至少为' + WARNING_NAMES[minimumWarningGrade]
+  return minimumWarningGrade === null ? '等级未确定' : '等级未确定，至少为' + warningGradeName(minimumWarningGrade)
 }
 
 export function staticAssessmentRows(assessment: StaticAssessmentResult) {
   const { partitionResults: { waterRichness, waterConductingChannel, staticHazard }, descriptions } = assessment
   const rows = [
-    { title: '富水性 · 单位涌水量', definition: STATIC_ZONE_DEFINITIONS.richness, value: waterRichness.specificCapacity,
+    { kind: 'richness' as const, value: waterRichness.specificCapacity,
       decimals: 6, partition: waterRichness, description: descriptions.waterRichness },
-    { title: '导水通道 · 保护层余量', definition: STATIC_ZONE_DEFINITIONS.channel, value: waterConductingChannel.protectionMarginM,
+    { kind: 'channel' as const, value: waterConductingChannel.protectionMarginM,
       decimals: 4, partition: waterConductingChannel, description: descriptions.waterConductingChannel },
-    { title: '静态危险性指数', definition: STATIC_ZONE_DEFINITIONS.hazard, value: staticHazard.hazardIndex,
+    { kind: 'hazard' as const, value: staticHazard.hazardIndex,
       decimals: 4, partition: staticHazard, description: descriptions.staticHazard },
   ]
-  return rows.map(({ title, definition, value, decimals, partition, description }) => ({
-    title,
-    valueText: formatAssessmentValue(value, definition.unit, decimals),
-    gradeText: partition.grade === null ? ASSESSMENT_MISSING_VALUE : `${partition.grade} 级 · ${definition.levels[partition.grade - 1]}`,
+  return rows.map(({ kind, value, decimals, partition, description }) => ({
+    title: kind === 'hazard' ? STATIC_PARTITION_RULES.hazard.metric :
+      `${STATIC_PARTITION_RULES[kind].name} · ${STATIC_PARTITION_RULES[kind].metric}`,
+    valueText: formatAssessmentValue(value, STATIC_PARTITION_RULES[kind].unit, decimals),
+    gradeText: partition.grade === null ? ASSESSMENT_MISSING_VALUE : `${partition.grade} 级 · ${staticPartitionName(kind, partition.grade)}`,
     description,
     unavailableReason: partition.unavailableReason,
   }))
 }
 
 export function dynamicAssessmentRows(assessment: DynamicAssessmentResult) {
-  const { rainfall3h, rainfall6h, rainfall12h, inflow, drainage, boreholeWaterLevel } = assessment
+  const { inflow, drainage, boreholeWaterLevel } = assessment
+  const rainfallRows = (Object.keys(RAINFALL_RULE.windows) as (keyof typeof RAINFALL_RULE.windows)[]).map(field => {
+    const reading = assessment[field]
+    return {
+      title: `${RAINFALL_RULE.windows[field].hours} h 累计降雨量`, reading,
+      value: reading.cumulativeRainfallMm, unit: RAINFALL_RULE.unit, gradeText: formatRainfallCondition(reading.rainfallCondition),
+    }
+  })
   const rows = [
-    { title: '3 h 累计降雨量', reading: rainfall3h, value: rainfall3h.cumulativeRainfallMm, unit: 'mm', gradeText: formatRainfallCondition(rainfall3h.rainfallCondition) },
-    { title: '6 h 累计降雨量', reading: rainfall6h, value: rainfall6h.cumulativeRainfallMm, unit: 'mm', gradeText: formatRainfallCondition(rainfall6h.rainfallCondition) },
-    { title: '12 h 累计降雨量', reading: rainfall12h, value: rainfall12h.cumulativeRainfallMm, unit: 'mm', gradeText: formatRainfallCondition(rainfall12h.rainfallCondition) },
-    { title: ASSESSMENT_SCORE_NAMES.inflow, reading: inflow, value: inflow.increasePercent, unit: '%', gradeText: formatWarningGrade(inflow.warningGrade) },
-    { title: '当日累计排水量', reading: drainage, value: drainage.dailyDrainageM3, unit: 'm³', gradeText: formatWarningGrade(drainage.warningGrade) },
-    { title: (boreholeWaterLevel.boreholeId ? boreholeWaterLevel.boreholeId + ' ' : '') + '24 h 水位降幅',
-      reading: boreholeWaterLevel, value: boreholeWaterLevel.waterLevelDropM, unit: 'm', gradeText: formatWarningGrade(boreholeWaterLevel.warningGrade) },
+    ...rainfallRows,
+    { title: INFLOW_WARNING_RULE.metric, reading: inflow, value: inflow.increasePercent,
+      unit: INFLOW_WARNING_RULE.unit, gradeText: formatWarningGrade(inflow.warningGrade) },
+    { title: DRAINAGE_WARNING_RULE.metric, reading: drainage, value: drainage.dailyDrainageM3,
+      unit: DRAINAGE_WARNING_RULE.unit, gradeText: formatWarningGrade(drainage.warningGrade) },
+    { title: (boreholeWaterLevel.boreholeId ? boreholeWaterLevel.boreholeId + ' ' : '') +
+        `${BOREHOLE_WATER_LEVEL_RULE.observationHours} h ${BOREHOLE_WATER_LEVEL_RULE.metric}`,
+      reading: boreholeWaterLevel, value: boreholeWaterLevel.waterLevelDropM,
+      unit: BOREHOLE_WATER_LEVEL_RULE.unit, gradeText: formatWarningGrade(boreholeWaterLevel.warningGrade) },
   ]
   return rows.map(({ title, reading, value, unit, gradeText }) => ({
     title,
@@ -379,6 +333,7 @@ export function matrixScoreRows(
   { staticAssessment, dynamicAssessment, waterloggedAreaAssessment }:
     Pick<RoofWaterAssessmentResult, 'staticAssessment' | 'dynamicAssessment' | 'waterloggedAreaAssessment'>,
   scores: Record<ScoreId, number>,
+  matchingRules = true,
 ) {
   const partitions = staticAssessment?.partitionResults
   const originalGrades = {
@@ -393,9 +348,10 @@ export function matrixScoreRows(
     return {
       id,
       title: `${id} ${ASSESSMENT_SCORE_NAMES[id]}`,
-      gradeText: id === 'C4' || id === 'C5' ? formatWarningGrade(grade) : grade === null ? ASSESSMENT_MISSING_VALUE : `${grade} 级`,
+      gradeText: matchingRules && (id === 'C4' || id === 'C5') ? formatWarningGrade(grade) :
+        grade === null ? ASSESSMENT_MISSING_VALUE : `${grade} 级`,
       score: scores[id],
-      role: id === 'C6' ? '通道档位' : `S1 权重 ${(WATER_SOURCE_WEIGHTS_THOUSANDTHS[id] / 1000).toFixed(3)}`,
+      role: id === 'C6' ? '通道档位' : !matchingRules ? 'S1' : `S1 权重 ${(WATER_SOURCE_RULE.weightsThousandths[id] / WATER_SOURCE_RULE.scale).toFixed(WATER_SOURCE_RULE.decimals)}`,
     }
   })
 }

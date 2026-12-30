@@ -3,8 +3,12 @@ import { test } from 'node:test'
 import { loadMineConfig } from '../src/services/roof-water-warning/mine-data.ts'
 import {
   analyzeDynamicWarnings, DAY_MS as day, HOUR_MS as hour, formatPlatformCalendarTime as stamp,
-  parseMonitoringRows, resolveAssessmentTime, waterLevelGrade, type MonitoringApiRow, type ReadMonitoringRows,
+  parseMonitoringRows, resolveAssessmentTime, type MonitoringApiRow, type ReadMonitoringRows,
 } from '../src/services/roof-water-warning/dynamic-assessment.ts'
+
+import {
+  RAINFALL_RULE, boreholeWarningGrade, drainageWarningGrade, inflowWarningGrade, rainfallConditionGrade,
+} from '../src/services/roof-water-warning/assessment-rules.ts'
 
 const time = Date.UTC(2025, 5, 15, 14, 35)
 const signal = new AbortController().signal
@@ -149,7 +153,7 @@ test('小时流量按起点对齐，基线排除本期，阈值升档，异常�
     const item = (await run(inflow(ratio))).inflow
     assert.equal(item.warningGrade, i)
     assert.match(item.description, /日均涌水量为 1000\.00 m³/)
-    assert.ok(item.description.includes(['持平，未达到涌水量预警阈值', '蓝色预警条件', '黄色预警条件', '橙色预警条件', '红色预警条件'][i]))
+    assert.ok(item.description.includes(['持平，未达到涌水量预警阈值，判定为无预警', '蓝色预警（IV级）条件', '黄色预警（III级）条件', '橙色预警（II级）条件', '红色预警（I级）条件'][i]))
   }
   const decreased = (await run(inflow(0.8))).inflow
   assert.equal(decreased.increasePercent, -20)
@@ -161,19 +165,19 @@ test('小时流量按起点对齐，基线排除本期，阈值升档，异常�
   assert.equal(complete.increasePercent,50)
   assert.ok(complete.description.includes(`${stamp(end-day)} 至 ${stamp(end)}，累计涌水量为 1500.00 m³`))
   assert.ok(complete.description.includes(`${stamp(end-8*day)} 至 ${stamp(end-day)}，累计涌水量为 7000.00 m³`))
-  assert.match(complete.description,/增加 50%，达到黄色预警条件/)
+  assert.match(complete.description,/增加 50%，达到黄色预警（III级）条件/)
   const zero = (await run(inflow(0.12, 0))).inflow
   assert.match(details(zero), /120.00.*基线为零/)
   assert.equal(zero.increasePercent, null)
   assert.equal(zero.warningGrade, null)
-  assert.doesNotMatch(zero.description, /%|预警条件/)
+  assert.doesNotMatch(zero.description, /%|预警（|无预警/)
   for (const gap of [0,191]) {
     for (const StatusId of [0,2,undefined]) {
       const item = (await run(rows.map((r,i) => i === gap ? { ...r, StatusId, ValueValid:1 } : r))).inflow
       const gapEnd = stamp(end - (191-gap)*hour)
       assert.equal(item.unavailableReason, `${gap ? '观测期' : '基线期'}缺少 1 小时（${rows[gap].StaTime} 至 ${gapEnd}）`)
       assert.match(item.description, gap ? /累计涌水量为 7000.00.*日均涌水量为 1000.00/ : /累计涌水量为 1500.00/)
-      assert.doesNotMatch(item.description, /%|预警条件/)
+      assert.doesNotMatch(item.description, /%|预警（|无预警/)
       assert.equal(item.increasePercent,null)
       assert.equal(item.warningGrade,null)
     }
@@ -237,7 +241,7 @@ test('排水量取当日最近有效累计，不跨日、不累加，包含 T �
       assert.equal(item.warningGrade, i+1+offset)
       assert.equal(item.pointCode, '3')
       assert.ok(item.description?.includes(`截至北京时间${stamp(time)}，当日累计排水量为 ${n+offset} m³`))
-      assert.ok(item.description?.includes(['未达到排水量预警阈值', '蓝色预警条件', '黄色预警条件', '橙色预警条件', '红色预警条件'][i+1+offset]))
+      assert.ok(item.description?.includes(['未达到排水量预警阈值，判定为无预警', '蓝色预警（IV级）条件', '黄色预警（III级）条件', '橙色预警（II级）条件', '红色预警（I级）条件'][i+1+offset]))
     }
   }
   const midnight = Date.UTC(2025,5,15)
@@ -253,10 +257,10 @@ test('排水量取当日最近有效累计，不跨日、不累加，包含 T �
 
 test('水位偏差须严格超过极差倍数，降幅含下限，稀疏基线够跨度即可评级', async () => {
   for (const [i,[multiple,minimum]] of [[0.7,0.1],[0.9,0.2],[1.5,0.3],[2,0.5]].entries()) {
-    assert.equal(waterLevelGrade(minimum,multiple,1), i)
-    assert.equal(waterLevelGrade(minimum,multiple+0.01,1), i+1)
+    assert.deepEqual([-1e-6, 0, 1e-6].map(offset => boreholeWarningGrade(minimum, multiple + offset, 1)), [i, i, i+1])
+    assert.deepEqual([-1e-6, 0, 1e-6].map(offset => boreholeWarningGrade(minimum + offset, multiple + 1e-6, 1)), [i, i+1, i+1])
   }
-  assert.equal(waterLevelGrade(0.08,10,0), 0)
+  assert.equal(boreholeWarningGrade(0.08,10,0), 0)
   const baseline = [reading(4,time-12*day,1001), reading(4,time-8*day,999), reading(4,time-2*day,1000)]
   const pair = [reading(4,time-day,996), reading(4,time,995.5), { ...reading(4,time,0), ValueTime: stamp(time)+'.001' }]
   const item = (await run([...baseline,...pair])).boreholeWaterLevel
@@ -266,11 +270,11 @@ test('水位偏差须严格超过极差倍数，降幅含下限，稀疏基线�
   assert.ok(item.description?.includes(`${stamp(time-31*day)} 至 ${stamp(time-day)}，有效观测 3 条`))
   assert.ok(item.description?.includes(`${baseline[0].ValueTime} 至 ${baseline[2].ValueTime}，实际覆盖 10.00 天`))
   assert.match(item.description!,/水位下降 0\.5 m/)
-  assert.match(item.description!,/平均水位为 1000\.000 m，最大变幅为 2 m，当前水位绝对偏差为 4\.5 m.*按矿井暂行判据，判定为红色预警/)
+  assert.match(item.description!,/平均水位为 1000\.000 m，最大变幅为 2 m，当前水位绝对偏差为 4\.5 m.*按矿井暂行判据，判定为红色预警（I级）/)
   const unchanged = (await run([...baseline,pair[0],reading(4,time,996)])).boreholeWaterLevel
   assert.equal(unchanged.waterLevelDropM,0)
   assert.equal(unchanged.warningGrade,0)
-  assert.match(unchanged.description!,/水位未发生变化.*未达到长观孔水位预警阈值/)
+  assert.match(unchanged.description!,/水位未发生变化.*未达到长观孔水位预警阈值，判定为无预警/)
   for (const insufficient of [
     [baseline[0],baseline[2]],
     [reading(4,time-11*day,1001), ...baseline.slice(1)],
@@ -332,4 +336,20 @@ test('只读取选定孔，保留早于基线的参考读数，不跨未查全�
   assert.equal(truncated.boreholeWaterLevel.waterLevelDropM,null)
   assert.equal(truncated.boreholeWaterLevel.warningGrade,null)
   assert.match(details(truncated.boreholeWaterLevel),/数据不完整/)
+})
+
+test('每个动态累计量和增幅分界上下及等号归属', () => {
+  const { rainfall3h, rainfall6h, rainfall12h } = RAINFALL_RULE.windows
+  for (const [window, boundary, lowerGrade, higherGrade] of [
+    [rainfall3h, 50, 0, 3], [rainfall3h, 100, 3, 4], [rainfall6h, 50, 0, 2], [rainfall12h, 50, 0, 1],
+  ] as const) {
+    assert.deepEqual([-1e-6, 0, 1e-6].map(offset => rainfallConditionGrade(window, boundary + offset)),
+      [lowerGrade, higherGrade, higherGrade])
+  }
+  for (const [index, boundary] of [30, 50, 80, 100].entries()) {
+    assert.deepEqual([-1e-6, 0, 1e-6].map(offset => inflowWarningGrade(boundary + offset)), [index, index+1, index+1])
+  }
+  for (const [index, boundary] of [22584, 47186, 71788, 96390].entries()) {
+    assert.deepEqual([-1e-6, 0, 1e-6].map(offset => drainageWarningGrade(boundary + offset)), [index, index+1, index+1])
+  }
 })

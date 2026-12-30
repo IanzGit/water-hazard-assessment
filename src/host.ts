@@ -189,6 +189,7 @@ export function workspaceHandler(
             ...assessment, // 同一次研判的业务结果。
             sources: {
               configurationRevision: sources.configurationRevision, // 报告展示的矿井配置版本。
+              rulesRevision: sources.rulesRevision ?? null,
               spatialFileNames: sources.spatialFiles.map(({ file }) => file.split(/[\\/]/).pop() ?? file),
               monitoringSystem: sources.monitoringSources?.system ?? null,
               hasMonitoringRequests: sources.hasMonitoringRequests, // 报告标注是否发起过监测请求。

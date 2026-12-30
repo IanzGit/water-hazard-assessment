@@ -6,7 +6,6 @@ import { ROOF_MAPS_ROUTE, WORKSPACE_ROUTE, WATER_HAZARD_GUIDE_NAME } from './con
 import { tools } from './agent.ts'
 
 export { apply as applyAgent, tools } from './agent.ts'
-export type { MonitoringMetric as RoofMetric, MonitoringPointConfig as SensorBinding, MonitoringMetric, MonitoringPointConfig } from './contracts.ts'
 
 const skillDefinition = {
   name: WATER_HAZARD_GUIDE_NAME,

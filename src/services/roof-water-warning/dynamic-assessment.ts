@@ -1,6 +1,10 @@
 import type { Execution } from '../../../../../shared/plugin-contract.ts'
 import { authorizeTool } from '../../../../../shared/runtime/authorization.ts'
-import { GEOLOGY_TOOL_NAME, WARNING_NAMES, getCurrentTime, RAINFALL_THRESHOLDS, INFLOW_THRESHOLDS, DRAINAGE_THRESHOLDS, WATER_LEVEL_THRESHOLDS } from '../../contracts.ts'
+import { GEOLOGY_TOOL_NAME, getCurrentTime } from '../../contracts.ts'
+import {
+  BOREHOLE_WATER_LEVEL_RULE, DRAINAGE_WARNING_RULE, INFLOW_WARNING_RULE, RAINFALL_RULE,
+  boreholeWarningGrade, drainageWarningGrade, inflowIncreasePercent, inflowWarningGrade, rainfallConditionGrade, rainfallConditionName, warningGradeName,
+} from './assessment-rules.ts'
 import type {
   MonitoringMetric, BoreholeSelection, DynamicAssessmentResult, MonitoringSource,
   MonitoringQuery, MonitoringSnapshot,
@@ -355,7 +359,7 @@ export async function queryMonitoring(
   }
 }
 
-// 动态风险计算。四类业务各自定义窗口、缺项和判据。
+// 动态风险计算。按统一判据处理四类监测时间序列并组织分项结果。
 
 export function resolveAssessmentTime(input: string | undefined, currentTime = getCurrentTime()): number {
   const currentTimeCalendarMs = Math.floor(currentTime / 1000) * 1000 + BEIJING_OFFSET_MS
@@ -410,10 +414,8 @@ export async function analyzeDynamicWarnings(
   )
   signal.throwIfAborted()
   return {
-    rainfall3h, // 截至研判时刻的最近 3 小时雨量及条件。
-    rainfall6h, // 截至研判时刻的最近 6 小时雨量及条件。
-    rainfall12h, // 截至研判时刻的最近 12 小时雨量及条件。
-    inflow, // 24 小时涌水量相对历史日均的增幅及等级，供综合预警使用。
+    rainfall3h, rainfall6h, rainfall12h, // 各个约定时窗的累计雨量及条件。
+    inflow, // 观测期涌水量相对历史日均的增幅及等级，供综合预警使用。
     drainage, // 当日最新有效累计排水量及分项等级。
     boreholeWaterLevel, // 指定长观孔的水位降幅及其等级，对应综合 C4。
   }
@@ -437,7 +439,8 @@ async function assessRainfall(
   pointCode: string | null, history: History, snapshot: () => Promise<ValidMonitoringReading | undefined>,
   assessmentTimeMs: number, isCurrentAssessment: boolean, signal: AbortSignal,
 ): Promise<Pick<DynamicAssessmentResult, 'rainfall3h' | 'rainfall6h' | 'rainfall12h'>> {
-  const oldestWindowStartMs = assessmentTimeMs - 12 * HOUR_MS
+  const { windows, initialReadingSearchHours, realtimeZeroMaxAgeMinutes, sampleStepMinutes, intensityUnit, unit } = RAINFALL_RULE
+  const oldestWindowStartMs = assessmentTimeMs - Math.max(...Object.values(windows).map(window => window.hours)) * HOUR_MS
   let historyReadings: ValidMonitoringReading[] = []
   let realtimeReading: ValidMonitoringReading | undefined
   let priorRainfallReading: ValidMonitoringReading | undefined
@@ -457,7 +460,7 @@ async function assessRainfall(
 
     if (!historyReadings[0] || !atOrBefore(historyReadings[0], oldestWindowStartMs)) {
       try {
-        priorRainfallReading = await earlierReading(history, oldestWindowStartMs, signal, 12 * HOUR_MS)
+        priorRainfallReading = await earlierReading(history, oldestWindowStartMs, signal, initialReadingSearchHours * HOUR_MS)
       } catch (error) {
         signal.throwIfAborted()
         baselineIssue = '起点前雨强回溯未完成，' + formatMonitoringError(error)
@@ -475,7 +478,8 @@ async function assessRainfall(
   if (mergedRealtimeReading) readingsByTime.set(mergedRealtimeReading.timestampKey, mergedRealtimeReading)
   const readings = [...readingsByTime.values()].sort((a, b) => a.timestampKey.localeCompare(b.timestampKey))
 
-  function calculateWindowRainfall(hours: 3 | 6 | 12): RainfallAssessment {
+  function calculateWindowRainfall(window: (typeof windows)[keyof typeof windows]): RainfallAssessment {
+    const { hours } = window
     const windowStartMs = assessmentTimeMs - hours * HOUR_MS
     const windowStartKey = timestampKey(windowStartMs)
     const historyCount = historyReadings.filter(r => r.timestampKey >= windowStartKey).length
@@ -489,8 +493,8 @@ async function assessRainfall(
       if (historyCount === 0 && realtimeReading && realtimeReading.value > 0) {
         unavailableReason = '实时雨强非零且窗口内无有效历史，无法评估'
       } else if (historyCount === 0 && isCurrentAssessment && realtimeReading?.value === 0 &&
-          assessmentTimeMs - realtimeReading.calendarMs <= MINUTE_MS) {
-        // 空历史只用一分钟内有效实时零值推定晴天，已有正雨强基准时不能覆盖它。
+          assessmentTimeMs - realtimeReading.calendarMs <= realtimeZeroMaxAgeMinutes * MINUTE_MS) {
+        // 空历史只用时效内的有效实时零值推定晴天，已有正雨强基准时不能覆盖它。
         if (baselineIssue && !initialRainfallReading) unavailableReason = baselineIssue
         else if (initialRainfallReading && initialRainfallReading.value > 0) {
           unavailableReason = '起点正雨强与实时零值之间缺少历史变化记录'
@@ -506,12 +510,12 @@ async function assessRainfall(
         let currentReading = initialRainfallReading
         let nextReadingIndex = 0
         const minuteRainfallAmountsMm: number[] = []
-        for (let minuteStartMs = windowStartMs; minuteStartMs < assessmentTimeMs; minuteStartMs += MINUTE_MS) {
+        for (let minuteStartMs = windowStartMs; minuteStartMs < assessmentTimeMs; minuteStartMs += sampleStepMinutes * MINUTE_MS) {
           const key = timestampKey(minuteStartMs)
           while (nextReadingIndex < inWindow.length && inWindow[nextReadingIndex].timestampKey <= key) {
             currentReading = inWindow[nextReadingIndex++]
           }
-          minuteRainfallAmountsMm.push(currentReading.value)
+          minuteRainfallAmountsMm.push(currentReading.value * sampleStepMinutes)
           if (currentReading === mergedRealtimeReading) usedRealtimeReading = currentReading
         }
         const rainfallMm = sumReadings(minuteRainfallAmountsMm)
@@ -520,27 +524,27 @@ async function assessRainfall(
       }
     }
     const rainfallCondition = cumulativeRainfallMm === null ? null :
-      RAINFALL_THRESHOLDS[hours].findLast(([limit]) => cumulativeRainfallMm >= limit)?.[1] ?? 0
+      rainfallConditionGrade(window, cumulativeRainfallMm)
     let description: string | null = null
     if (cumulativeRainfallMm !== null && rainfallCondition !== null) {
       const interval = formatMonitoringInterval(windowStartMs, assessmentTimeMs)
       if (inferredFromZeroReading) {
         description = `北京时间${interval}期间无有效历史雨强记录。` +
-          `雨量测点状态正常，${inferredFromZeroReading.time}的有效实时雨强为 0 mm/min，据此推定近${hours}小时累计降雨量为 0 mm，未达到该时段的雨量预警阈值。`
+          `雨量测点状态正常，${inferredFromZeroReading.time}的有效实时雨强为 0 ${intensityUnit}，据此推定近${hours}小时累计降雨量为 0 ${unit}，未达到该时段的雨量预警阈值。`
         if (initialRainfallReading && initialRainfallReading !== inferredFromZeroReading) {
-          description += `窗口起点的参考雨强为 ${initialRainfallReading.value} mm/min（${initialRainfallReading.time}）。`
+          description += `窗口起点的参考雨强为 ${initialRainfallReading.value} ${intensityUnit}（${initialRainfallReading.time}）。`
         }
       } else {
         const condition = rainfallCondition === 0 ? '未达到该时段的雨量预警阈值'
-          : `已达到${WARNING_NAMES[rainfallCondition]}雨量条件`
+          : `已达到${rainfallConditionName(rainfallCondition)}`
         description = `根据矿井降雨监测数据，统计北京时间${interval}期间的累计降雨量。` +
-          `近${hours}小时累计降雨量为 ${Number(cumulativeRainfallMm.toFixed(6))} mm，${condition}。窗口内有效记录 ${inWindow.length} 条。`
+          `近${hours}小时累计降雨量为 ${Number(cumulativeRainfallMm.toFixed(6))} ${unit}，${condition}。窗口内有效记录 ${inWindow.length} 条。`
         if (initialRainfallReading) {
           const readingKind = initialRainfallReading === usedRealtimeReading ? '实时雨强' : '雨强'
-          description += `窗口起点沿用 ${initialRainfallReading.time} 采集的${readingKind} ${initialRainfallReading.value} mm/min。`
+          description += `窗口起点沿用 ${initialRainfallReading.time} 采集的${readingKind} ${initialRainfallReading.value} ${intensityUnit}。`
         }
         if (usedRealtimeReading && usedRealtimeReading !== initialRainfallReading) {
-          description += `统计采用了 ${usedRealtimeReading.time} 采集的实时雨强 ${usedRealtimeReading.value} mm/min。`
+          description += `统计采用了 ${usedRealtimeReading.time} 采集的实时雨强 ${usedRealtimeReading.value} ${intensityUnit}。`
         }
       }
     }
@@ -553,9 +557,9 @@ async function assessRainfall(
     }
   }
 
-  const rainfall3h = calculateWindowRainfall(3)
-  const rainfall6h = calculateWindowRainfall(6)
-  const rainfall12h = calculateWindowRainfall(12)
+  const rainfall3h = calculateWindowRainfall(windows.rainfall3h)
+  const rainfall6h = calculateWindowRainfall(windows.rainfall6h)
+  const rainfall12h = calculateWindowRainfall(windows.rainfall12h)
   return { rainfall3h, rainfall6h, rainfall12h }
 }
 
@@ -583,7 +587,7 @@ function calculateInflowPeriod(
       }
     }
   }
-  const totalVolumeM3 = flowRateByHour && !missingHourRanges.length ? sumReadings(hourlyFlowRatesM3PerMin) * 60 : null
+  const totalVolumeM3 = flowRateByHour && !missingHourRanges.length ? sumReadings(hourlyFlowRatesM3PerMin) * (HOUR_MS / MINUTE_MS) : null
   return {
     totalVolumeM3: totalVolumeM3 !== null && Number.isFinite(totalVolumeM3) ? totalVolumeM3 : null, // 该期完整的累计涌水量（m³）。
     missingHourCount: flowRateByHour ? (endMs - startMs) / HOUR_MS - hourlyFlowRatesM3PerMin.length : null, // 缺小时数，查询失败时为空。
@@ -595,8 +599,9 @@ async function assessInflow(
   pointCode: string | null, history: History, assessmentTimeMs: number, signal: AbortSignal,
 ): Promise<DynamicAssessmentResult['inflow']> {
   const hourWindowEndMs = Math.floor(assessmentTimeMs / HOUR_MS) * HOUR_MS
-  const observationStartMs = hourWindowEndMs - DAY_MS
-  const baselineStartMs = hourWindowEndMs - 8 * DAY_MS
+  const { observationHours, baselineDays, volumeUnit } = INFLOW_WARNING_RULE
+  const observationStartMs = hourWindowEndMs - observationHours * HOUR_MS
+  const baselineStartMs = observationStartMs - baselineDays * DAY_MS
   let flowRateByHour: Map<number, number> | null = null
   let historyIssue: string | null = null
   try {
@@ -611,11 +616,11 @@ async function assessInflow(
   const baselinePeriod = calculateInflowPeriod(flowRateByHour, baselineStartMs, observationStartMs)
   const observationVolumeM3 = observationPeriod.totalVolumeM3
   const baselineVolumeM3 = baselinePeriod.totalVolumeM3
-  const baselineDailyVolumeM3 = baselineVolumeM3 === null ? null : baselineVolumeM3 / 7
-  const increase = observationVolumeM3 !== null && baselineDailyVolumeM3 !== null && baselineDailyVolumeM3 > 0
-    ? Number(((observationVolumeM3 - baselineDailyVolumeM3) / baselineDailyVolumeM3 * 100).toPrecision(14)) : null
+  const baselineDailyVolumeM3 = baselineVolumeM3 === null ? null : baselineVolumeM3 / baselineDays
+  const increase = observationVolumeM3 !== null && baselineDailyVolumeM3 !== null
+    ? inflowIncreasePercent(observationVolumeM3, baselineDailyVolumeM3) : null
   const increasePercent = increase !== null && Number.isFinite(increase) ? increase : null
-  const warningGrade = increasePercent === null ? null : INFLOW_THRESHOLDS.filter(limit => increasePercent >= limit).length
+  const warningGrade = increasePercent === null ? null : inflowWarningGrade(increasePercent)
 
   const unavailableReason = historyIssue ?? (increasePercent === null ? [
     describeInflowGap('观测期', observationPeriod),
@@ -625,21 +630,22 @@ async function assessInflow(
 
   const observationInterval = formatMonitoringInterval(observationStartMs, hourWindowEndMs)
   const baselineInterval = formatMonitoringInterval(baselineStartMs, observationStartMs)
-  let description = `矿井涌水量监测的最近完整24小时观测期为北京时间${observationInterval}` +
-    (observationVolumeM3 === null ? '。' : `，累计涌水量为 ${observationVolumeM3.toFixed(2)} m³。`) +
-    `此前连续7天的基线期为${baselineInterval}` +
-    (baselineVolumeM3 === null ? '' : `，累计涌水量为 ${baselineVolumeM3.toFixed(2)} m³`) +
-    (baselineDailyVolumeM3 === null ? '。' : `，日均涌水量为 ${baselineDailyVolumeM3.toFixed(2)} m³。`)
+  let description = `矿井涌水量监测的最近完整${observationHours}小时观测期为北京时间${observationInterval}` +
+    (observationVolumeM3 === null ? '。' : `，累计涌水量为 ${observationVolumeM3.toFixed(2)} ${volumeUnit}。`) +
+    `此前连续${baselineDays}天的基线期为${baselineInterval}` +
+    (baselineVolumeM3 === null ? '' : `，累计涌水量为 ${baselineVolumeM3.toFixed(2)} ${volumeUnit}`) +
+    (baselineDailyVolumeM3 === null ? '。' : `，日均涌水量为 ${baselineDailyVolumeM3.toFixed(2)} ${volumeUnit}。`)
   if (increasePercent !== null && warningGrade !== null) {
     const change = increasePercent === 0 ? '本次涌水量与历史日均水平持平'
-      : `与历史日均水平相比，本次涌水量${increasePercent > 0 ? '增加' : '减少'} ${Math.abs(increasePercent)}%`
-    const conclusion = warningGrade === 0 ? '未达到涌水量预警阈值' : `达到${WARNING_NAMES[warningGrade]}预警条件`
+      : `与历史日均水平相比，本次涌水量${increasePercent > 0 ? '增加' : '减少'} ${Math.abs(increasePercent)}${INFLOW_WARNING_RULE.unit}`
+    const conclusion = warningGrade === 0 ? `未达到涌水量预警阈值，判定为${warningGradeName(warningGrade)}`
+      : `达到${warningGradeName(warningGrade)}条件`
     description += `${change}，${conclusion}。`
   }
 
   return {
     pointCode, // 绑定的涌水监测点编码。
-    increasePercent, // 24 小时累计量相比基线日均的变化百分比，基线为零时为空。
+    increasePercent, // 观测期累计量相比基线日均的变化百分比，基线为零时为空。
     warningGrade, // 增幅预警等级，是综合监测复合和 R1 的输入。
     description, // 两个统计时段、可用水量及涌水变化研判。
     unavailableReason, // 取数、小时覆盖或增幅计算的缺项原因。
@@ -665,11 +671,11 @@ async function assessDrainage(
   }
   const dailyDrainageM3 = latestReading?.value ?? null
   const observedAt = latestReading?.time ?? null
-  const warningGrade = dailyDrainageM3 === null ? null : DRAINAGE_THRESHOLDS.filter(limit => dailyDrainageM3 >= limit).length
+  const warningGrade = dailyDrainageM3 === null ? null : drainageWarningGrade(dailyDrainageM3)
   const description = warningGrade === null ? null
-    : `根据矿井排水量监测数据，截至北京时间${observedAt}，当日累计排水量为 ${dailyDrainageM3} m³。` +
-      (warningGrade === 0 ? '当前累计排水量未达到排水量预警阈值。'
-        : `按照矿井排水量分级判据，当前排水量达到${WARNING_NAMES[warningGrade]}预警条件。`)
+    : `根据矿井排水量监测数据，截至北京时间${observedAt}，当日累计排水量为 ${dailyDrainageM3} ${DRAINAGE_WARNING_RULE.unit}。` +
+      (warningGrade === 0 ? `当前累计排水量未达到排水量预警阈值，判定为${warningGradeName(warningGrade)}。`
+        : `按照矿井排水量分级判据，当前排水量达到${warningGradeName(warningGrade)}条件。`)
   const unavailableReason = latestReading ? null : historyIssue ?? '当日无有效累计读数'
 
   return {
@@ -685,7 +691,7 @@ const timestampKey = (ms: number) => formatPlatformCalendarTime(ms) + '.0000000'
 const atOrBefore = (r: Pick<ParsedPlatformReading, 'timestampKey'>, time: number) => r.timestampKey <= timestampKey(time)
 
 // 回溯只跨过已查全的空白区间。
-async function earlierReading(history: History, end: number, signal: AbortSignal, firstSpan = 30 * DAY_MS) {
+async function earlierReading(history: History, end: number, signal: AbortSignal, firstSpan: number) {
   const earliest = parseBeijingCalendarDate('0001-01-01')
   for (let span = firstSpan; end > earliest; span *= 2) {
     signal.throwIfAborted()
@@ -696,15 +702,13 @@ async function earlierReading(history: History, end: number, signal: AbortSignal
   }
 }
 
-export function waterLevelGrade(drop: number, deviation: number, range: number): number {
-  return WATER_LEVEL_THRESHOLDS.filter(([multiple, minimum]) => deviation > Number((multiple * range).toPrecision(15)) && drop >= minimum).length
-}
-
 async function assessBorehole(
   selection: BoreholeSelection, pointCode: string | null, history: History, assessmentTimeMs: number, signal: AbortSignal,
 ): Promise<DynamicAssessmentResult['boreholeWaterLevel']> {
-  const referenceTimeMs = assessmentTimeMs - DAY_MS
-  const baselineStartMs = referenceTimeMs - 30 * DAY_MS
+  const { observationHours, baselineDays, minimumBaselineSpanDays, minimumBaselineReadings, waterLevelDifferenceDecimals, unit } =
+    BOREHOLE_WATER_LEVEL_RULE
+  const referenceTimeMs = assessmentTimeMs - observationHours * HOUR_MS
+  const baselineStartMs = referenceTimeMs - baselineDays * DAY_MS
   const referenceKey = timestampKey(referenceTimeMs)
   let historyIssue = selection.unavailableReason
   let historical: ValidMonitoringReading[] = []
@@ -728,9 +732,9 @@ async function assessBorehole(
     if (!latest) unavailableReason = '查询区间内无有效历史水位'
     else if (latest.timestampKey <= referenceKey) unavailableReason = '两个截止时刻命中同一条记录，无法计算降幅'
     else if (!reference) {
-      // 只有 31 天批次内没有参考读数时，才回溯更早的历史。
+      // 初次查询找不到参考读数时，按基线时长开始向前回溯。
       try {
-        reference = await earlierReading(history, baselineStartMs, signal)
+        reference = await earlierReading(history, baselineStartMs, signal, baselineDays * DAY_MS)
         if (!reference) unavailableReason = '已查历史无有效参考水位'
       } catch (error) {
         signal.throwIfAborted()
@@ -739,18 +743,18 @@ async function assessBorehole(
     }
   }
 
-  // 从较大的标高相减时去除二进制尾差，避免恰好 0.1 m 被判为不足。
-  const dropM = latest && reference && !unavailableReason ? Number((reference.value - latest.value).toFixed(12)) : null
+  // 从较大的标高相减时去除二进制尾差，避免恰好达到降幅分界时掉档。
+  const dropM = latest && reference && !unavailableReason ? Number((reference.value - latest.value).toFixed(waterLevelDifferenceDecimals)) : null
   const waterLevelDropM = dropM !== null && Number.isFinite(dropM) ? dropM : null
-  const minimumLastTimeKey = first && formatPlatformCalendarTime(first.calendarMs + 10 * DAY_MS) + first.timestampKey.slice(19)
+  const minimumLastTimeKey = first && formatPlatformCalendarTime(first.calendarMs + minimumBaselineSpanDays * DAY_MS) + first.timestampKey.slice(19)
   let meanWaterLevelM: number | null = null
   let maximumVariationM: number | null = null
   let absoluteDeviationM: number | null = null
   let warningGrade: number | null = null
   if (dropM !== null && waterLevelDropM === null) unavailableReason = '水位降幅计算结果无效'
   if (waterLevelDropM !== null && latest) {
-    if (baseline.length < 3 || !last || !minimumLastTimeKey || last.timestampKey < minimumLastTimeKey) {
-      unavailableReason = '基线需至少 3 条且跨度至少 10 天，无法评级'
+    if (baseline.length < minimumBaselineReadings || !last || !minimumLastTimeKey || last.timestampKey < minimumLastTimeKey) {
+      unavailableReason = `基线需至少 ${minimumBaselineReadings} 条且跨度至少 ${minimumBaselineSpanDays} 天，无法评级`
     } else {
       const levels = baseline.map(r => r.value)
       const average = sumReadings(levels) / levels.length
@@ -759,13 +763,13 @@ async function assessBorehole(
         minimum = Math.min(minimum, level)
         maximum = Math.max(maximum, level)
       }
-      const range = Number((maximum - minimum).toFixed(12))
-      const deviation = Number(Math.abs(latest.value - average).toFixed(12))
+      const range = Number((maximum - minimum).toFixed(waterLevelDifferenceDecimals))
+      const deviation = Number(Math.abs(latest.value - average).toFixed(waterLevelDifferenceDecimals))
       meanWaterLevelM = Number.isFinite(average) ? average : null
       maximumVariationM = Number.isFinite(range) ? range : null
       absoluteDeviationM = Number.isFinite(deviation) ? deviation : null
       if (maximumVariationM !== null && absoluteDeviationM !== null) {
-        warningGrade = waterLevelGrade(waterLevelDropM, absoluteDeviationM, maximumVariationM)
+        warningGrade = boreholeWarningGrade(waterLevelDropM, absoluteDeviationM, maximumVariationM)
       } else unavailableReason = '历史水位统计结果无效，无法评级'
     }
   }
@@ -775,23 +779,23 @@ async function assessBorehole(
     ? `根据工作面空间位置，选取${distance}${selection.boreholeId}长观孔开展水位分析。` : null
   const skippedDescription = selection.skippedBoreholeIds.length
     ? `候选孔 ${selection.skippedBoreholeIds.join('、')} 因坐标缺失或无效未参与选孔。` : null
-  const waterLevelChange = waterLevelDropM === null ? null : waterLevelDropM === 0 ? '按24小时观测窗口比较，水位未发生变化。'
-    : `按24小时观测窗口比较，水位${waterLevelDropM > 0 ? '下降' : '上升'} ${Math.abs(waterLevelDropM)} m。`
+  const waterLevelChange = waterLevelDropM === null ? null : waterLevelDropM === 0 ? `按${observationHours}小时观测窗口比较，水位未发生变化。`
+    : `按${observationHours}小时观测窗口比较，水位${waterLevelDropM > 0 ? '下降' : '上升'} ${Math.abs(waterLevelDropM)} ${unit}。`
   const baselineDescription = historyIssue ? null
-    : `此前30天历史水位统计时段为北京时间${formatMonitoringInterval(baselineStartMs, referenceTimeMs)}，有效观测 ${baseline.length} 条` +
+    : `此前${baselineDays}天历史水位统计时段为北京时间${formatMonitoringInterval(baselineStartMs, referenceTimeMs)}，有效观测 ${baseline.length} 条` +
       (spanDays !== null && first && last ? `，首末观测时间为 ${first.time} 至 ${last.time}，实际覆盖 ${spanDays.toFixed(2)} 天。` : '。')
   const statistics = [
-    meanWaterLevelM === null ? null : `平均水位为 ${meanWaterLevelM.toFixed(3)} m`,
-    maximumVariationM === null ? null : `最大变幅为 ${maximumVariationM} m`,
-    absoluteDeviationM === null ? null : `当前水位绝对偏差为 ${absoluteDeviationM} m`,
+    meanWaterLevelM === null ? null : `平均水位为 ${meanWaterLevelM.toFixed(3)} ${unit}`,
+    maximumVariationM === null ? null : `最大变幅为 ${maximumVariationM} ${unit}`,
+    absoluteDeviationM === null ? null : `当前水位绝对偏差为 ${absoluteDeviationM} ${unit}`,
   ].filter(Boolean).join('，')
   const conclusion = warningGrade === null ? null : warningGrade === 0
-    ? '按矿井暂行判据，未达到长观孔水位预警阈值。'
-    : `按矿井暂行判据，判定为${WARNING_NAMES[warningGrade]}预警。`
+    ? `按矿井暂行判据，未达到长观孔水位预警阈值，判定为${warningGradeName(warningGrade)}。`
+    : `按矿井暂行判据，判定为${warningGradeName(warningGrade)}。`
   const description = [
     selectionDescription, skippedDescription,
-    reference && reference !== latest ? `参考水位为 ${reference.value} m（${reference.time}）。` : null,
-    latest ? `最新水位为 ${latest.value} m（${latest.time}）。` : null,
+    reference && reference !== latest ? `参考水位为 ${reference.value} ${unit}（${reference.time}）。` : null,
+    latest ? `最新水位为 ${latest.value} ${unit}（${latest.time}）。` : null,
     waterLevelChange, baselineDescription, statistics ? statistics + '。' : null, conclusion,
   ].filter(Boolean).join('') || null
 
