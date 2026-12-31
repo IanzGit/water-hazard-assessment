@@ -119,21 +119,86 @@ export const styles = /* css */ `
 .wh .staticColumn tbody tr[data-clickable]:hover, .wh .gradeTable tbody tr:hover { background: #f3f7fd; }
 .wh .monitorColumn td:nth-child(3) { font-variant-numeric: tabular-nums; }
 .wh .empty { color: var(--muted); padding: 8px 9px; overflow-wrap: anywhere; }
-.wh .viewport, .wh .roofViewport { position: relative; min-height: 0; }
-.wh .viewport { flex: 1; overflow: hidden; background: #f9fafb; }
+.wh .viewport, .wh .roofViewport { position: relative; min-height: 0; background: #f8fafc; }
+.wh .viewport { flex: 1; overflow: hidden; }
 .wh .geo, .wh .roofViewport canvas { display: block; width: 100%; height: 100%; }
 .wh .geo, .wh .interactive canvas { cursor: grab; touch-action: none; }
 .wh .geo:active, .wh .interactive canvas:active { cursor: grabbing; }
-.wh .geo [data-point], .wh .geo [data-face] { cursor: pointer; }
-.wh .north, .wh .zoom, .wh .scaleBar { position: absolute; }
-.wh .north { top: 7px; left: 9px; font-weight: 650; }
-.wh .zoom { top: 7px; right: 7px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
-.wh .zoom button { min-height: 25px; padding: 2px 7px; }
-.wh .scaleBar { bottom: 8px; left: 10px; padding: 1px 4px; background: #fffd; }
-.wh .scaleBar i { display: block; height: 5px; border: 1px solid #394452; border-top: 0; }
-.wh .legend { display: flex; flex: none; flex-wrap: wrap; gap: 3px 11px; padding: 5px 8px; font-size: 12px; border-top: 1px solid var(--line); }
-.wh .legend span { white-space: nowrap; }
-.wh .legend i { width: 10px; height: 10px; display: inline-block; margin-right: 4px; border: 1px solid #66717b50; vertical-align: -1px; }
+.wh .geo [data-point], .wh .geo [data-cluster], .wh .geo [data-face] { cursor: pointer; }
+.wh .mapCommand {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.wh .mapCommand button {
+  min-height: 25px;
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 19px;
+  border-color: #d4dee7;
+  color: #354858;
+  background: #fff;
+  box-shadow: 0 1px 2px #22394c0a;
+}
+.wh .mapCommand button:hover:not(:disabled), .wh .mapCommand button[aria-pressed=true] {
+  color: #0b61c0;
+  border-color: #9bbedd;
+  background: #edf5ff;
+}
+.wh .legend {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: #435465;
+  border-top: 1px solid var(--line);
+  background: #fff;
+}
+.wh .legend span, .wh .legendToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.wh .legendToggle {
+  border: 0;
+  padding: 0 2px;
+  min-height: 20px;
+  background: transparent;
+  color: #435465;
+  font-size: 12px;
+  border-radius: 2px;
+}
+.wh .legendToggle:hover:not(:disabled) { background: #f0f5fa; color: #174b89; }
+.wh .legendToggle[aria-pressed=false] { opacity: .42; text-decoration: line-through; }
+.wh .mapKey {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  flex: none;
+  border-radius: 1px;
+  background: var(--key);
+  border: 1px solid #58778930;
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
+}
+.wh .mapKey.boundary { background: transparent; border: 2px solid var(--key); }
+.wh .mapKey.line { width: 15px; height: 2px; border: 0; border-radius: 1px; }
+.wh .mapKey.circle { width: 8px; height: 8px; border-radius: 50%; border: 0; }
+.wh .mapKey.hollow { width: 8px; height: 8px; border-radius: 50%; background: #fff; border: 1.5px solid var(--key); }
+.wh .mapKey.diamond { width: 8px; height: 8px; border: 0; transform: rotate(45deg); margin: 0 2px; }
+.wh .mapKey.hatch {
+  border: 1px solid #bec8d2;
+  background: repeating-linear-gradient(135deg, #e5e9ee 0 3px, #bac5d1 3px 4px, #e5e9ee 4px 6px);
+}
 .wh .historyControls { padding: 5px 8px; border-bottom: 1px solid var(--line); }
 .wh .historyControls small { display: block; margin-top: 3px; overflow-wrap: anywhere; }
 .wh .historyDates { display: grid; gap: 4px; margin-top: 5px; }
@@ -190,7 +255,7 @@ export const styles = /* css */ `
 .wh .mapTabs button { min-height: 35px; }
 .wh .roofFigure { min-width: 0; margin: 0; }
 .wh .roofFigure figcaption { font-weight: 650; text-align: center; padding: 5px; }
-.wh .roofViewport { aspect-ratio: 5 / 4; overflow: hidden; }
+.wh .roofViewport { aspect-ratio: 16 / 9; overflow: hidden; }
 .wh .roofViewport img { display: block; width: 100%; height: auto; }
 .wh .interactive { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .wh .interactive .roofViewport { aspect-ratio: auto; flex: 1; }
@@ -255,7 +320,8 @@ export const styles = /* css */ `
 .wh .paper > h3 { margin: 19px 0 9px; padding-bottom: 4px; border-bottom: 1px solid var(--line); font-size: 16px; }
 .wh .paper h4 { margin: 12px 0 4px; display: flex; align-items: center; justify-content: space-between; font-size: 14px; }
 .wh .paper .gradeTable { border: 1px solid var(--line); }
-.wh .paper .roofFigure { max-width: 700px; margin: 8px auto 12px; border: 1px solid var(--line); }
+.wh .paper .roofFigure { max-width: 720px; margin: 8px auto 14px; border: 1px solid var(--line); }
+.wh .paper .roofFigure .legend { justify-content: center; }
 .wh.standalone { padding: 14px; background: var(--light); }
 
 @media (max-width: 850px) {
@@ -275,9 +341,9 @@ export const REPORT_PRINT_STYLES = /* css */ `
   .wh .paper { border: 0; padding: 0; max-width: none; }
   .wh .paper h2, .wh .paper h3, .wh .paper h4 { break-after: avoid; }
   .wh .paper table, .wh .paper figure, .wh .paper .summary, .wh .reportSection:has(figure) { break-inside: avoid; }
-  .wh .paper .roofFigure { max-width: 158mm; }
+  .wh .paper .roofFigure { max-width: 168mm; }
   .wh .paper .gradeTable button, .wh .paper .summary button { color: inherit; pointer-events: none; }
-  .wh .paper h4 button, .wh .paper .chevron, .wh dialog { display: none !important; }
+  .wh .paper .mapCommand, .wh .paper h4 button, .wh .paper .chevron, .wh dialog { display: none !important; }
   .wh .paper { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
 }
 `

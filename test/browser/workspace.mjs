@@ -200,7 +200,7 @@ try {
         if (method === 'stroke' && !args.length && path?.starts.length > 1) {
           window.mapPaints.set(this.canvas, { roadways: path, mineOutline: false })
         }
-        if (method === 'stroke' && args.length && this.strokeStyle === '#344353') {
+        if (method === 'stroke' && args.length && this.strokeStyle === '#587789') {
           const paint = window.mapPaints.get(this.canvas)
           if (paint) paint.mineOutline = true
         }
@@ -296,11 +296,38 @@ try {
   await page.goto(origin)
   await home.getByText('积水区', { exact: true }).filter({ visible: true }).first().waitFor()
   assert.equal(monitoringRequestCount, 0)
-  assert.equal(await home.locator('[data-point]').count(), 55)
+  const homeStationStats = () => home.evaluate(root => {
+    const singles = [...root.querySelectorAll('[data-point]')]
+    const clusters = [...root.querySelectorAll('[data-cluster]')]
+    const groups = singles.length + clusters.reduce((sum, el) => sum + Number(el.getAttribute('data-group-count') || 0), 0)
+    const stations = [...singles, ...clusters].reduce((sum, el) => sum + Number(el.getAttribute('data-station-count') || 0), 0)
+    return { singles: singles.length, clusters: clusters.length, groups, stations }
+  })
+  const fullStats = await homeStationStats()
+  assert.equal(fullStats.groups, 55)
+  assert.equal(fullStats.stations, 63)
+  assert.ok(fullStats.clusters > 0, '全图小比例尺下应对密集测点进行视觉聚合')
+  // 点击聚合点可查看全部实际成员，不丢失测点
+  const firstCluster = home.locator('[data-cluster]').first()
+  const expectedClusterMembers = Number(await firstCluster.getAttribute('data-station-count'))
+  await firstCluster.click()
+  await dialog.waitFor()
+  assert.equal(await dialog.locator('.stationChoices button').count(), expectedClusterMembers)
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden' })
+  // 切换图层、方向与标注控制
+  await home.locator('.legendToggle', { hasText: '巷道' }).click()
+  assert.equal(await home.locator('[data-map-layer="roadways"]').count(), 0)
+  await home.locator('.legendToggle', { hasText: '巷道' }).click()
   assert.equal(await home.locator('[data-face]').count(), 6)
   const roads = home.locator('[data-map-layer="roadways"] polyline')
   assert.equal(await roads.count(), 540)
   assert.equal(await roads.evaluateAll(lines => lines.reduce((count, line) => count + line.points.length, 0)), 3946)
+  await home.getByRole('button', { name: '标注', exact: true }).click()
+  assert.equal(await home.getByRole('button', { name: '标注', exact: true }).getAttribute('aria-pressed'), 'true')
+  await home.getByRole('button', { name: '标注', exact: true }).click()
+  await home.getByRole('button', { name: '正北', exact: true }).click()
+  await home.getByRole('button', { name: '版面适配', exact: true }).click()
   assert.deepEqual(await home.locator('.staticColumn h3').allTextContents(), ['积水区', '钻孔涌水量', '工作面信息'])
   await home.getByRole('columnheader', { name: '煤厚/m', exact: true }).waitFor()
   assert.deepEqual(await home.locator('.staticColumn th').allTextContents(),
@@ -320,6 +347,8 @@ try {
   await page.getByLabel('选择工作面').selectOption('I040206')
   await home.getByRole('button', { name: '开始研判' }).waitFor()
   await click('定位工作面')
+  const zoomedStats = await homeStationStats()
+  assert.ok(zoomedStats.clusters < fullStats.clusters, '放大定位工作面后聚合应自动展开')
   await click('全图')
   assert.deepEqual(await historyCharts.locator('h4').allTextContents(), ['降雨量', '长观孔水位标高', '矿井涌水量', '矿井排水量'])
   assert.equal(await historyCharts.getByText('尚未获取', { exact: true }).count(), 4)
@@ -347,7 +376,8 @@ try {
   await click('关闭')
 
   const requestsBeforeUnbound = monitoringRequestCount
-  await home.locator('[data-point="36389130.97,4201181.609"]').click()
+  const z7Coord = '36389130.97,4201181.609'
+  await home.locator(`[data-point="${z7Coord}"], [data-cluster*="${z7Coord}"]`).first().click()
   await dialog.waitFor()
   const unbound = dialog.getByRole('button', { name: /Z7.*仅图纸测点/ })
   if (await unbound.count()) await unbound.click()
@@ -450,6 +480,18 @@ try {
     await resultGrid.locator('.resultTables').evaluate(element => { element.scrollTop = 0 })
   }
 
+  const sampleCanvasHexColors = (locator) => locator.evaluate(canvas => {
+    const ctx = canvas.getContext('2d')
+    const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    const counts = new Map()
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 240) continue
+      const hex = '#' + [data[i], data[i + 1], data[i + 2]].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase()
+      counts.set(hex, (counts.get(hex) || 0) + 1)
+    }
+    return { width, height, counts: Object.fromEntries(counts) }
+  })
+  const mapSnaps = {}
   for (const [name, kind] of [['富水性分区图', 'richness'], ['导水通道分区图', 'channel'], ['危险性分区图', 'hazard']]) {
     await click(name)
     const canvas = overview.locator('canvas[data-roof-map="' + kind + '"]')
@@ -459,9 +501,35 @@ try {
     assert.equal(paint.roadways.lines, 3946 - 540)
     assert.equal(paint.roadways.closes, 0)
     assert.equal(paint.mineOutline, kind === 'richness')
+    const palette = await sampleCanvasHexColors(canvas)
+    assert.ok((palette.counts['#CB4D52'] || 0) > 100, `${kind} 应使用新版五级红色 #CB4D52`)
+    assert.ok((palette.counts['#174B89'] || 0) > 20, `${kind} 目标工作面应使用深蓝轮廓 #174B89`)
+    assert.equal(palette.counts['#ED1F24'] || 0, 0, `${kind} 不应残留旧纯红填充`)
+    if (kind === 'richness') {
+      assert.ok((palette.counts['#489C76'] || 0) > 50, '富水性分区图应包含一级绿色 #489C76')
+      assert.ok((palette.counts['#E59960'] || 0) > 500, '富水性分区图应包含四级橙色 #E59960')
+      const beforeLabels = await canvas.evaluate(el => el.toDataURL())
+      await overview.getByRole('button', { name: '标注', exact: true }).click()
+      assert.notEqual(await canvas.evaluate(el => el.toDataURL()), beforeLabels)
+      await overview.getByRole('button', { name: '标注', exact: true }).click()
+      assert.equal(await canvas.evaluate(el => el.toDataURL()), beforeLabels)
+    } else {
+      assert.ok((palette.counts['#E5E9EE'] || 0) > 40, `${kind} 东端未参与分级区域应保留斜线底色 #E5E9EE`)
+      assert.equal(await overview.getByRole('button', { name: '标注', exact: true }).count(), 0)
+    }
+    mapSnaps[kind] = await canvas.evaluate(el => el.toDataURL())
+    await shot('map-' + kind)
   }
+  assert.equal(mapSnaps.channel, mapSnaps.hazard, '同分布结果下导水通道与危险性分区图应保持完全一致的默认视角与着色')
   const hazardCanvas = overview.locator('canvas')
   const initial = await hazardCanvas.evaluate(element => element.toDataURL())
+  await overview.getByRole('button', { name: '正北', exact: true }).click()
+  const northImage = await hazardCanvas.evaluate(element => element.toDataURL())
+  assert.notEqual(northImage, initial)
+  const northPalette = await sampleCanvasHexColors(hazardCanvas)
+  assert.ok((northPalette.counts['#E5E9EE'] || 0) > 40, '正北方向下未分级区域仍应正确裁剪显示')
+  await overview.getByRole('button', { name: '版面适配', exact: true }).click()
+  assert.equal(await hazardCanvas.evaluate(element => element.toDataURL()), initial)
   await click('全图')
   assert.notEqual(await hazardCanvas.evaluate(element => element.toDataURL()), initial)
   await click('定位工作面')
@@ -545,6 +613,33 @@ try {
   for (const name of warningLabels) assert.ok(html.includes(name), name)
   await offline.setContent(html)
   assert.ok(await offline.evaluate(() => Array.from(document.images).every(image => image.naturalWidth > 0)))
+  const offlineImageColors = await offline.evaluate(() => Array.from(document.images).map(img => {
+    const c = document.createElement('canvas')
+    c.width = img.naturalWidth
+    c.height = img.naturalHeight
+    const ctx = c.getContext('2d')
+    ctx.drawImage(img, 0, 0)
+    const { data } = ctx.getImageData(0, 0, c.width, c.height)
+    const counts = new Map()
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 240) continue
+      const hex = '#' + [data[i], data[i + 1], data[i + 2]].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase()
+      counts.set(hex, (counts.get(hex) || 0) + 1)
+    }
+    return { alt: img.alt, width: img.naturalWidth, height: img.naturalHeight, counts: Object.fromEntries(counts) }
+  }))
+  assert.equal(offlineImageColors.length, 3)
+  for (const img of offlineImageColors) {
+    assert.ok(img.width >= 960 && img.height >= 540, `${img.alt} 离线 PNG 应具备高分辨率`)
+    assert.ok((img.counts['#CB4D52'] || 0) > 200, `${img.alt} 离线 PNG 应包含新版五级色 #CB4D52`)
+    assert.ok((img.counts['#174B89'] || 0) > 40, `${img.alt} 离线 PNG 应包含深蓝工作面轮廓 #174B89`)
+  }
+  assert.ok((offlineImageColors[1].counts['#E5E9EE'] || 0) > 80, '离线导水通道图应包含未分级斜线底色')
+  assert.ok((offlineImageColors[2].counts['#E5E9EE'] || 0) > 80, '离线危险性图应包含未分级斜线底色')
+  if (process.env.WH_PREVIEW) {
+    await offline.setViewportSize({ width: 1100, height: 900 })
+    await offline.screenshot({ path: join(process.env.WH_PREVIEW, 'offline-report.png'), fullPage: true })
+  }
   assert.equal(await offline.locator('article .summary').innerText(), overviewConclusion)
   assert.deepEqual(await assessmentTables(offline.locator('article')), overviewGrades)
   await checkReportBody(offline.locator('article'), redSentence)

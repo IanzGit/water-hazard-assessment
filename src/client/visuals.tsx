@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import type { MineOverview, MonitoringStation, SpatialMonitoringStation, XY, RoofMapsDto, RoofMapDto, HistoryMonitoringSnapshot } from '../contracts.ts'
+import type {
+  HistoryMonitoringSnapshot,
+  MineOverview,
+  MonitoringStation,
+  RoofMapDto,
+  RoofMapsDto,
+  SpatialMonitoringStation,
+  XY,
+} from '../contracts.ts'
 
 export function WaterIcon({ size = 18 }: { size?: number }) {
   return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none"
@@ -8,6 +16,388 @@ export function WaterIcon({ size = 18 }: { size?: number }) {
   </svg>
 }
 
+// 统一地图视觉规范：四张地图共用低饱和度底图色与五级分区色。
+export const MAP_COLORS = {
+  background: '#F8FAFC',
+  mineFill: '#EEF3F5',
+  mineStroke: '#587789',
+  workfaceFill: '#C9D9E9',
+  workfaceStroke: '#8BA3B9',
+  targetFill: '#91B9E3',
+  targetStroke: '#174B89',
+  invalidWorkfaceStroke: '#A88D61',
+  waterloggedFill: '#8AC6DF',
+  waterloggedStroke: '#267FA6',
+  roadwayStroke: '#617786',
+  richnessRoadwayStroke: '#435967',
+  boreholeFill: '#9C7139',
+  boundStationFill: '#18897F',
+  unboundStationStroke: '#6C8795',
+  unclassifiedFill: '#E5E9EE',
+  unclassifiedHatch: '#BAC5D1',
+  compassPrimary: '#344C61',
+  compassSecondary: '#92A5B5',
+  scaleInk: '#425A6F',
+  labelInk: '#3C5265',
+  labelLeader: '#8193A1',
+  labelBorder: '#D5DDE4',
+  targetLabelBorder: '#B6C9DD',
+} as const
+
+export const MAP_GRADE_COLORS = ['#489C76', '#A5C978', '#EACB70', '#E59960', '#CB4D52'] as const
+
+const MINE_MAX_ROTATION = (57 * Math.PI) / 180
+const STATION_CLUSTER_DISTANCE_PX = 12
+const STATIC_MAP_ASPECT_RATIO = 9 / 16
+
+type MapCamera = { center: XY; scale: number; rotation: number }
+type MapPadding = { top: number; right: number; bottom: number; left: number }
+type Rect = { x: number; y: number; w: number; h: number }
+type PlacedLabel = { anchor: XY; box: Rect; leaderEnd: XY; text: string; target: boolean }
+type LegendShape = 'area' | 'boundary' | 'line' | 'circle' | 'hollow' | 'diamond' | 'hatch'
+type MapStation = MonitoringStation | SpatialMonitoringStation
+type StationGroup = { key: string; xy: XY; stations: MapStation[]; hasBound: boolean }
+type StationCluster = { screen: XY; groups: StationGroup[]; stations: MapStation[]; hasBound: boolean }
+
+function clamp(value: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, value))
+}
+
+function roundCoord(value: number) {
+  return Number(value.toFixed(2))
+}
+
+function mapPadding(interactive: boolean): MapPadding {
+  return interactive
+    ? { top: 44, right: 34, bottom: 38, left: 34 }
+    : { top: 28, right: 34, bottom: 38, left: 34 }
+}
+
+function uniqueRingPoints(points: readonly XY[]): readonly XY[] {
+  if (points.length > 2) {
+    const first = points[0]
+    const last = points[points.length - 1]
+    if (first[0] === last[0] && first[1] === last[1]) return points.slice(0, -1)
+  }
+  return points
+}
+
+function averagePoint(points: readonly XY[]): XY {
+  const unique = uniqueRingPoints(points)
+  if (!unique.length) return [0, 0]
+  let sumX = 0
+  let sumY = 0
+  for (const [x, y] of unique) {
+    sumX += x
+    sumY += y
+  }
+  return [sumX / unique.length, sumY / unique.length]
+}
+
+// 依据真实空间点集主轴计算版面适配旋转角（弧度，屏幕顺时针为正），不改变原始坐标。
+function principalAxisRotation(points: readonly XY[]): number {
+  const unique = uniqueRingPoints(points)
+  if (unique.length < 2) return 0
+  const [cx, cy] = averagePoint(unique)
+  let xx = 0
+  let yy = 0
+  let xy = 0
+  for (const [x, y] of unique) {
+    const dx = x - cx
+    const dy = cy - y
+    xx += dx * dx
+    yy += dy * dy
+    xy += dx * dy
+  }
+  if (Math.abs(xx - yy) < 1e-9 && Math.abs(xy) < 1e-9) return 0
+  return -0.5 * Math.atan2(2 * xy, xx - yy)
+}
+
+function adaptiveRotation(points: readonly XY[], width: number, height: number, northUp: boolean, clampToMineLimit: boolean): number {
+  if (northUp || width < height) return 0
+  const angle = principalAxisRotation(points)
+  return clampToMineLimit ? clamp(angle, -MINE_MAX_ROTATION, MINE_MAX_ROTATION) : angle
+}
+
+function fitMapCamera(
+  points: readonly XY[],
+  width: number,
+  height: number,
+  rotation: number,
+  expand: number,
+  interactive: boolean,
+): MapCamera {
+  if (!points.length) return { center: [0, 0], scale: 1, rotation }
+  const ref = averagePoint(points)
+  const cos = Math.cos(rotation)
+  const sin = Math.sin(rotation)
+  let minX = Infinity
+  let maxX = -Infinity
+  let minY = Infinity
+  let maxY = -Infinity
+  for (const [x, y] of points) {
+    const dx = x - ref[0]
+    const dy = ref[1] - y
+    const rx = dx * cos - dy * sin
+    const ry = dx * sin + dy * cos
+    if (rx < minX) minX = rx
+    if (rx > maxX) maxX = rx
+    if (ry < minY) minY = ry
+    if (ry > maxY) maxY = ry
+  }
+  const midX = (minX + maxX) / 2
+  const midY = (minY + maxY) / 2
+  const pad = mapPadding(interactive)
+  const plotWidth = Math.max(40, width - pad.left - pad.right)
+  const plotHeight = Math.max(40, height - pad.top - pad.bottom)
+  const spanX = Math.max(maxX - minX, 1)
+  const spanY = Math.max(maxY - minY, 1)
+  return {
+    center: [
+      ref[0] + midX * cos + midY * sin,
+      ref[1] - (-midX * sin + midY * cos),
+    ],
+    scale: Math.min(plotWidth / spanX, plotHeight / spanY) / expand,
+    rotation,
+  }
+}
+
+function createProjector(camera: MapCamera, width: number, height: number, interactive: boolean) {
+  const pad = mapPadding(interactive)
+  const originX = (pad.left + width - pad.right) / 2
+  const originY = (pad.top + height - pad.bottom) / 2
+  const { center, scale, rotation } = camera
+  const cos = Math.cos(rotation)
+  const sin = Math.sin(rotation)
+  return ([x, y]: XY): XY => {
+    const dx = x - center[0]
+    const dy = center[1] - y
+    return [
+      originX + (dx * cos - dy * sin) * scale,
+      originY + (dx * sin + dy * cos) * scale,
+    ]
+  }
+}
+
+function panCamera(camera: MapCamera, deltaScreenX: number, deltaScreenY: number): MapCamera {
+  const cos = Math.cos(camera.rotation)
+  const sin = Math.sin(camera.rotation)
+  return {
+    ...camera,
+    center: [
+      camera.center[0] - (deltaScreenX * cos + deltaScreenY * sin) / camera.scale,
+      camera.center[1] - (deltaScreenX * sin - deltaScreenY * cos) / camera.scale,
+    ],
+  }
+}
+
+function zoomCamera(
+  camera: MapCamera,
+  factor: number,
+  minScale: number,
+  maxScale: number,
+  anchor?: { screen: XY; width: number; height: number; interactive: boolean },
+): MapCamera {
+  const nextScale = clamp(camera.scale * factor, minScale, maxScale)
+  if (!anchor || nextScale === camera.scale) return { ...camera, scale: nextScale }
+  const pad = mapPadding(anchor.interactive)
+  const originX = (pad.left + anchor.width - pad.right) / 2
+  const originY = (pad.top + anchor.height - pad.bottom) / 2
+  const sx = anchor.screen[0] - originX
+  const sy = anchor.screen[1] - originY
+  const deltaRatio = 1 / camera.scale - 1 / nextScale
+  const cos = Math.cos(camera.rotation)
+  const sin = Math.sin(camera.rotation)
+  return {
+    ...camera,
+    scale: nextScale,
+    center: [
+      camera.center[0] + (sx * cos + sy * sin) * deltaRatio,
+      camera.center[1] + (sx * sin - sy * cos) * deltaRatio,
+    ],
+  }
+}
+
+function scaleBar(pixelsPerMeter: number) {
+  if (!Number.isFinite(pixelsPerMeter) || pixelsPerMeter <= 0) return { width: 0, label: '' }
+  const targetMeters = 92 / pixelsPerMeter
+  const base = 10 ** Math.floor(Math.log10(targetMeters))
+  const meters = [1, 2, 5, 10].map(value => value * base).findLast(value => value <= targetMeters) ?? base
+  return {
+    width: meters * pixelsPerMeter,
+    label: meters >= 1000 ? `${Number((meters / 1000).toFixed(2))} km` : `${Number(meters.toFixed(2))} m`,
+  }
+}
+
+function compassGeometry(rotation: number) {
+  const cx = 30
+  const cy = 34
+  return {
+    cx,
+    cy,
+    angleDeg: (rotation * 180) / Math.PI,
+    labelX: clamp(cx + 21 * Math.sin(rotation), 11, 50),
+    labelY: clamp(cy - 21 * Math.cos(rotation), 13, 56),
+  }
+}
+
+function inViewport([x, y]: XY, width: number, height: number, margin = 4) {
+  return x >= margin && x <= width - margin && y >= margin && y <= height - margin
+}
+
+function estimateLabelWidth(text: string, target: boolean) {
+  let width = 12
+  for (const ch of text) {
+    width += /[\u3400-\u9FFF]/.test(ch) ? (target ? 12.5 : 11) : (target ? 7.6 : 6.6)
+  }
+  return Math.max(target ? 48 : 34, Math.ceil(width))
+}
+
+function createLabelPlacer(width: number, height: number, interactive: boolean, markerAnchors: readonly XY[] = []) {
+  const uiOccupied: Rect[] = [
+    { x: 0, y: 0, w: 62, h: 66 },
+    { x: 0, y: Math.max(0, height - 42), w: 142, h: 42 },
+  ]
+  if (interactive) {
+    uiOccupied.push({ x: Math.max(0, width - 335), y: 0, w: 335, h: 42 })
+  }
+  const labelOccupied: Rect[] = [...uiOccupied]
+  const markerBoxes: Rect[] = markerAnchors
+    .filter(point => inViewport(point, width, height))
+    .map(([x, y]) => ({ x: x - 4, y: y - 4, w: 8, h: 8 }))
+
+  const overlaps = (a: Rect, b: Rect) =>
+    a.x < b.x + b.w + 3 && a.x + a.w + 3 > b.x && a.y < b.y + b.h + 3 && a.y + a.h + 3 > b.y
+
+  return (
+    anchor: XY,
+    text: string,
+    options?: { target?: boolean; force?: boolean; measureWidth?: (label: string) => number },
+  ): PlacedLabel | null => {
+    const target = options?.target ?? false
+    const force = options?.force ?? false
+    const [x, y] = anchor
+    if (!inViewport(anchor, width, height)) return null
+    const tw = options?.measureWidth ? Math.max(target ? 48 : 34, Math.ceil(options.measureWidth(text) + 12)) : estimateLabelWidth(text, target)
+    const th = target ? 23 : 18
+    const candidates: XY[] = [
+      [10, -th - 6], [10, 7], [-tw - 10, -th - 6], [-tw - 10, 7],
+      [20, -th - 16], [-tw - 20, 16], [18, 22], [-tw - 18, -th - 20],
+      [32, -th - 8], [-tw - 32, 4], [6, 32], [-tw / 2, -th - 24],
+      [-tw / 2, 24], [38, -th - 22], [-tw - 38, -th - 22], [38, 20], [-tw - 38, 20],
+    ]
+    const withinPlot = (r: Rect) => r.x >= 4 && r.y >= 4 && r.x + r.w <= width - 4 && r.y + r.h <= height - 4
+    let box = candidates
+      .map(([dx, dy]): Rect => ({ x: x + dx, y: y + dy, w: tw, h: th }))
+      .find(r => withinPlot(r) && !labelOccupied.some(item => overlaps(item, r)) && !markerBoxes.some(item => overlaps(item, r)))
+    if (!box) {
+      box = candidates
+        .map(([dx, dy]): Rect => ({ x: x + dx, y: y + dy, w: tw, h: th }))
+        .find(r => withinPlot(r) && !labelOccupied.some(item => overlaps(item, r)))
+    }
+    if (!box) {
+      if (!force) return null
+      box = {
+        x: clamp(x + 8, 5, Math.max(5, width - tw - 5)),
+        y: clamp(y - th - 6, 5, Math.max(5, height - th - 5)),
+        w: tw,
+        h: th,
+      }
+    }
+    labelOccupied.push(box)
+    return {
+      anchor,
+      box,
+      leaderEnd: [clamp(x, box.x, box.x + box.w), box.y + box.h / 2],
+      text,
+      target,
+    }
+  }
+}
+
+function MapLegendKey({ color, shape }: { color: string; shape: LegendShape }) {
+  return <i className={`mapKey ${shape}`} style={{ ['--key' as string]: color }} aria-hidden="true" />
+}
+
+function svgPoints(ring: readonly XY[], project: (point: XY) => XY) {
+  return ring.map(point => project(point).map(roundCoord).join(',')).join(' ')
+}
+
+function diamondPath(x: number, y: number, radius: number) {
+  const rx = roundCoord(x)
+  const ry = roundCoord(y)
+  return `M${rx} ${roundCoord(y - radius)}L${roundCoord(x + radius)} ${ry}L${rx} ${roundCoord(y + radius)}L${roundCoord(x - radius)} ${ry}Z`
+}
+
+function SvgLabel({ label }: { label: PlacedLabel }) {
+  const { anchor, box, leaderEnd, text, target } = label
+  return <g pointerEvents="none">
+    <line
+      x1={roundCoord(anchor[0])}
+      y1={roundCoord(anchor[1])}
+      x2={roundCoord(leaderEnd[0])}
+      y2={roundCoord(leaderEnd[1])}
+      stroke={target ? MAP_COLORS.targetStroke : MAP_COLORS.labelLeader}
+      strokeWidth={target ? 1.2 : 0.8}
+    />
+    <rect
+      x={roundCoord(box.x)}
+      y={roundCoord(box.y)}
+      width={box.w}
+      height={box.h}
+      rx={3}
+      fill="#fff"
+      fillOpacity={0.95}
+      stroke={target ? MAP_COLORS.targetLabelBorder : MAP_COLORS.labelBorder}
+      strokeWidth={0.85}
+    />
+    <text
+      x={roundCoord(box.x + box.w / 2)}
+      y={roundCoord(box.y + box.h / 2 + (target ? 4 : 3.5))}
+      textAnchor="middle"
+      fontSize={target ? 12 : 10.5}
+      fontWeight={target ? 650 : 500}
+      fill={target ? MAP_COLORS.targetStroke : MAP_COLORS.labelInk}
+    >
+      {text}
+    </text>
+  </g>
+}
+
+function SvgCartography({ camera, height }: { camera: MapCamera; height: number }) {
+  const compass = compassGeometry(camera.rotation)
+  const scale = scaleBar(camera.scale)
+  const barWidth = roundCoord(scale.width)
+  return <g pointerEvents="none">
+    <g transform={`translate(${compass.cx},${compass.cy}) rotate(${roundCoord(compass.angleDeg)})`}>
+      <path d="M0 -15L5.5 7L0 3.5L-5.5 7Z" fill={MAP_COLORS.compassPrimary} stroke="#fff" strokeWidth={0.6} />
+      <path d="M0 -15V3.5L-5.5 7Z" fill={MAP_COLORS.compassSecondary} />
+    </g>
+    <text
+      x={roundCoord(compass.labelX)}
+      y={roundCoord(compass.labelY + 3.5)}
+      fontSize={11}
+      fontWeight={650}
+      textAnchor="middle"
+      fill={MAP_COLORS.compassPrimary}
+      stroke="#fff"
+      strokeWidth={2.5}
+      paintOrder="stroke fill"
+    >
+      北
+    </text>
+    {barWidth > 0 && <g transform={`translate(16,${roundCoord(height - 14)})`}>
+      <rect x={-5} y={-19} width={barWidth + 10} height={24} rx={2} fill="#fff" fillOpacity={0.9} />
+      <path d={`M0 -4V1H${barWidth}V-4`} fill="none" stroke={MAP_COLORS.scaleInk} strokeWidth={1.3} />
+      <text x={roundCoord(barWidth / 2)} y={-6} fontSize={11} fill={MAP_COLORS.scaleInk} textAnchor="middle">
+        {scale.label}
+      </text>
+    </g>}
+  </g>
+}
+
+type MineLayerKey = 'workfaces' | 'roadways' | 'waterlogged' | 'boreholes' | 'boundStations' | 'unboundStations'
+
 export function MineMap({
   mineOverview,
   select,
@@ -15,409 +405,961 @@ export function MineMap({
 }: {
   mineOverview: MineOverview
   select: (face: string) => void
-  open: (points: (MonitoringStation | SpatialMonitoringStation)[]) => void
+  open: (points: MapStation[]) => void
 }) {
   const viewport = useRef<HTMLDivElement>(null)
-  const [size, setSize] = useState({ width: 620, height: 620 })
-  const mineBoundaryAvailable = mineOverview.mineBoundary.length || Object.keys(mineOverview.workfaceBoundaries).length || mineOverview.roadwayPolylines.length
+  const svgRef = useRef<SVGSVGElement>(null)
+  const [size, setSize] = useState({ width: 620, height: 380 })
+  const [viewMode, setViewMode] = useState<'full' | 'face'>('full')
+  const [northUp, setNorthUp] = useState(false)
+  const [showLabels, setShowLabels] = useState(false)
+  const [customCamera, setCustomCamera] = useState<MapCamera | null>(null)
+  const [layers, setLayers] = useState<Record<MineLayerKey, boolean>>({
+    workfaces: true,
+    roadways: true,
+    waterlogged: true,
+    boreholes: true,
+    boundStations: true,
+    unboundStations: true,
+  })
+  const drag = useRef<{ x: number; y: number; camera: MapCamera } | null>(null)
+  const moved = useRef(false)
+
+  const {
+    mineBoundary,
+    workfaceBoundaries,
+    selectedWorkfaceCode,
+    workfacesWithInvalidBoundaries,
+    roadwayPolylines,
+    waterloggedAreaBoundaries,
+    boreholeMarkers,
+    monitoringStations,
+    unboundMonitoringStations,
+  } = mineOverview
+
+  const mineBoundaryAvailable = mineBoundary.length > 0 || Object.keys(workfaceBoundaries).length > 0 || roadwayPolylines.length > 0
+
   useEffect(() => {
     const element = viewport.current
     if (!element) return
     const observer = new ResizeObserver(([{ contentRect }]) => {
-      if (contentRect.width && contentRect.height) setSize({ width: contentRect.width, height: contentRect.height })
+      if (contentRect.width > 0 && contentRect.height > 0) {
+        setSize({ width: Math.round(contentRect.width), height: Math.round(contentRect.height) })
+      }
     })
     observer.observe(element)
     return () => observer.disconnect()
   }, [mineBoundaryAvailable])
-  const [view, setView] = useState({ scale: 1, x: 0, y: 0 })
-  const drag = React.useRef<{ x: number; y: number; dx: number; dy: number } | null>(null)
-  const moved = React.useRef(false)
-  const { mineBoundary, workfaceBoundaries, selectedWorkfaceCode, registeredWorkfaceCodes, workfacesWithInvalidBoundaries,
-    roadwayPolylines, waterloggedAreaBoundaries, boreholeMarkers, monitoringStations, unboundMonitoringStations } = mineOverview
-  const mapStations = [...monitoringStations, ...unboundMonitoringStations]
-  const coords = [...mineBoundary, ...Object.values(workfaceBoundaries).flat(), ...roadwayPolylines.flat()]
-  if (!coords.length) return <section className="panel">暂无可用边界数据</section>
-  function bounds(points: XY[]) {
-    const xs = points.map((p) => p[0]),
-      ys = points.map((p) => p[1])
-    return [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
-  }
-  const [xmin, xmax, ymin, ymax] = bounds(coords)
-  const factor = Math.min(Math.max(size.width - 44, 1) / Math.max(xmax - xmin, 1),
-    Math.max(size.height - 44, 1) / Math.max(ymax - ymin, 1))
-  const project = ([x, y]: XY) => [(x - (xmax + xmin) / 2) * factor, ((ymax + ymin) / 2 - y) * factor]
-  const points = (ring: XY[]) => ring.map((p) => project(p).join(',')).join(' ')
-  const zoom = (by: number) => setView(v => ({ ...v, scale: Math.min(40, Math.max(1, v.scale * by)) }))
+
+  useEffect(() => {
+    if (viewMode === 'face') setCustomCamera(null)
+  }, [selectedWorkfaceCode, viewMode])
+
   const selectedWorkfaceBoundary = workfaceBoundaries[selectedWorkfaceCode]
-  function centerOnWorkface() {
-    if (!selectedWorkfaceBoundary) return
-    const [west, east, south, north] = bounds(selectedWorkfaceBoundary)
-    const [x, y] = project([(west + east) / 2, (south + north) / 2])
-    setView({ x, y, scale: Math.min(30, (size.width - 44) / Math.max((east - west) * factor, 1),
-      (size.height - 44) / Math.max((north - south) * factor, 1)) })
+
+  const allStationPoints = useMemo(() => {
+    const points: XY[] = []
+    for (const station of monitoringStations) if (station.xy) points.push(station.xy)
+    for (const station of unboundMonitoringStations) if (station.xy) points.push(station.xy)
+    return points
+  }, [monitoringStations, unboundMonitoringStations])
+
+  const fullExtentPoints = useMemo(() => {
+    const points: XY[] = [
+      ...mineBoundary,
+      ...boreholeMarkers.map(hole => hole.xy),
+      ...allStationPoints,
+    ]
+    if (!points.length) {
+      points.push(...Object.values(workfaceBoundaries).flat(), ...roadwayPolylines.flat())
+    }
+    return points
+  }, [mineBoundary, boreholeMarkers, allStationPoints, workfaceBoundaries, roadwayPolylines])
+
+  const mineAxisPoints = mineBoundary.length ? mineBoundary : fullExtentPoints
+
+  const computeAutoCamera = (mode: 'full' | 'face', forceNorth = northUp): MapCamera => {
+    const focusFace = mode === 'face' && !!selectedWorkfaceBoundary?.length
+    const targetPoints = focusFace ? selectedWorkfaceBoundary : fullExtentPoints
+    const axisPoints = focusFace ? selectedWorkfaceBoundary : mineAxisPoints
+    const rotation = adaptiveRotation(axisPoints, size.width, size.height, forceNorth, !focusFace)
+    return fitMapCamera(targetPoints, size.width, size.height, rotation, focusFace ? 1.38 : 1.04, true)
   }
-  const stationsByCoordinate = new Map<string, (MonitoringStation | SpatialMonitoringStation)[]>()
-  for (const station of mapStations) {
-    if (!station.xy) continue
-    const coordinateKey = station.xy.join()
-    const stationsAtCoordinate = stationsByCoordinate.get(coordinateKey)
-    if (stationsAtCoordinate) stationsAtCoordinate.push(station)
-    else stationsByCoordinate.set(coordinateKey, [station])
+
+  const fullCamera = computeAutoCamera('full')
+  const faceCamera = selectedWorkfaceBoundary?.length ? computeAutoCamera('face') : fullCamera
+  const camera = customCamera ?? (viewMode === 'face' ? faceCamera : fullCamera)
+  const minScale = fullCamera.scale * 0.5
+  const maxScale = Math.max(fullCamera.scale * 40, faceCamera.scale * 16)
+
+  const cameraRef = useRef({ camera, minScale, maxScale, width: size.width, height: size.height })
+  cameraRef.current = { camera, minScale, maxScale, width: size.width, height: size.height }
+
+  useEffect(() => {
+    const element = svgRef.current
+    if (!element) return
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault()
+      const rect = element.getBoundingClientRect()
+      const { camera: current, minScale: minS, maxScale: maxS, width, height } = cameraRef.current
+      const factor = event.deltaY < 0 ? 1.25 : 1 / 1.25
+      setCustomCamera(zoomCamera(current, factor, minS, maxS, {
+        screen: [event.clientX - rect.left, event.clientY - rect.top],
+        width,
+        height,
+        interactive: true,
+      }))
+    }
+    element.addEventListener('wheel', onWheel, { passive: false })
+    return () => element.removeEventListener('wheel', onWheel)
+  }, [mineBoundaryAvailable])
+
+  // 同坐标测点先合并成员列表，再按屏幕距离视觉聚合；放大后自动展开，绝不修改真实坐标或丢失测点。
+  const stationGroups = useMemo<StationGroup[]>(() => {
+    const grouped = new Map<string, StationGroup>()
+    const visibleStations: MapStation[] = [
+      ...(layers.boundStations ? monitoringStations : []),
+      ...(layers.unboundStations ? unboundMonitoringStations : []),
+    ]
+    for (const station of visibleStations) {
+      if (!station.xy) continue
+      const key = station.xy.join(',')
+      const existing = grouped.get(key)
+      if (existing) {
+        existing.stations.push(station)
+        if (station.code !== null) existing.hasBound = true
+      } else {
+        grouped.set(key, {
+          key,
+          xy: station.xy,
+          stations: [station],
+          hasBound: station.code !== null,
+        })
+      }
+    }
+    return [...grouped.values()]
+  }, [monitoringStations, unboundMonitoringStations, layers.boundStations, layers.unboundStations])
+
+  const stationsByKey = useMemo(() => new Map(stationGroups.map(group => [group.key, group])), [stationGroups])
+
+  if (!fullExtentPoints.length) return <section className="panel">暂无可用边界数据</section>
+
+  const project = createProjector(camera, size.width, size.height, true)
+
+  const clusters: StationCluster[] = []
+  for (const group of stationGroups) {
+    const screen = project(group.xy)
+    if (!inViewport(screen, size.width, size.height, -10)) continue
+    const match = clusters.find(cluster =>
+      Math.hypot(screen[0] - cluster.screen[0], screen[1] - cluster.screen[1]) < STATION_CLUSTER_DISTANCE_PX)
+    if (match) {
+      const count = match.groups.length
+      match.screen = [
+        (match.screen[0] * count + screen[0]) / (count + 1),
+        (match.screen[1] * count + screen[1]) / (count + 1),
+      ]
+      match.groups.push(group)
+      match.stations.push(...group.stations)
+      if (group.hasBound) match.hasBound = true
+    } else {
+      clusters.push({
+        screen,
+        groups: [group],
+        stations: [...group.stations],
+        hasBound: group.hasBound,
+      })
+    }
   }
-  const zoomScale = view.scale
-  // 不同坐标在小比例尺下也可能互相遮挡。点击时把与标记相交的点一起列出。
-  function findNearbyStations(coordinateKey: string) {
-    const coordinates = stationsByCoordinate.get(coordinateKey)?.[0].xy
-    if (!coordinates) return []
-    const [x, y] = project(coordinates)
-    return mapStations.filter((p) => {
-      if (!p.xy) return false
-      const [px, py] = project(p.xy)
-      return Math.hypot(x - px, y - py) * zoomScale <= 12
-    })
+
+  const placeLabel = createLabelPlacer(size.width, size.height, true)
+  const placedLabels: PlacedLabel[] = []
+  if (selectedWorkfaceBoundary?.length) {
+    const label = placeLabel(project(averagePoint(selectedWorkfaceBoundary)), selectedWorkfaceCode, { target: true, force: true })
+    if (label) placedLabels.push(label)
   }
-  const labels = [
-    ['#447e79', '井田'], ['#2879cc', '选定工作面'], ['#6591b5', '工作面'], ['#58717a', '巷道'],
-    ['#169dcb', '积水区'], ['#99703c', '钻孔'], ['#046d6c', '监测点'],
+  if (showLabels) {
+    if (layers.boreholes) {
+      for (const hole of boreholeMarkers) {
+        const label = placeLabel(project(hole.xy), hole.name)
+        if (label) placedLabels.push(label)
+      }
+    }
+    for (const cluster of clusters) {
+      if (cluster.groups.length === 1 && cluster.stations.length === 1) {
+        const name = cluster.stations[0].name
+        const shortName = name.length > 12 ? name.slice(0, 11) + '…' : name
+        const label = placeLabel(cluster.screen, shortName)
+        if (label) placedLabels.push(label)
+      }
+    }
+  }
+
+  const toggleLayer = (key: MineLayerKey) => setLayers(prev => ({ ...prev, [key]: !prev[key] }))
+  const zoomBy = (factor: number) => setCustomCamera(zoomCamera(camera, factor, minScale, maxScale))
+
+  const legendItems: { key: 'mine' | 'target' | MineLayerKey; label: string; color: string; shape: LegendShape; toggleable: boolean }[] = [
+    { key: 'mine', label: '井田', color: MAP_COLORS.mineStroke, shape: 'boundary', toggleable: false },
+    { key: 'target', label: '选定工作面', color: MAP_COLORS.targetStroke, shape: 'boundary', toggleable: false },
+    { key: 'workfaces', label: '工作面', color: MAP_COLORS.workfaceFill, shape: 'area', toggleable: true },
+    { key: 'roadways', label: '巷道', color: MAP_COLORS.roadwayStroke, shape: 'line', toggleable: true },
+    { key: 'waterlogged', label: '积水区', color: MAP_COLORS.waterloggedFill, shape: 'area', toggleable: true },
+    { key: 'boreholes', label: '钻孔', color: MAP_COLORS.boreholeFill, shape: 'diamond', toggleable: true },
+    { key: 'boundStations', label: '平台测点', color: MAP_COLORS.boundStationFill, shape: 'circle', toggleable: true },
+    { key: 'unboundStations', label: '图纸测点', color: MAP_COLORS.unboundStationStroke, shape: 'hollow', toggleable: true },
   ]
+
   return (
     <section className="panel map">
       <div className="sectionTitle">
         <h3>井田水文一张图</h3>
-        <button className="link" disabled={!selectedWorkfaceBoundary} onClick={centerOnWorkface}>
+        <button
+          className="link"
+          disabled={!selectedWorkfaceBoundary}
+          onClick={() => { setViewMode('face'); setCustomCamera(null) }}
+        >
           定位工作面
         </button>
       </div>
       <div className="viewport" ref={viewport}>
         <svg
+          ref={svgRef}
           className="geo"
-          viewBox={[view.x - size.width / (2 * zoomScale), view.y - size.height / (2 * zoomScale), size.width / zoomScale, size.height / zoomScale].join(' ')}
-          onPointerDown={(e) => {
-            const mapSvg = e.currentTarget
-            drag.current = { x: e.clientX, y: e.clientY, dx: view.x, dy: view.y }
+          aria-label="井田水文一张图"
+          viewBox={`0 0 ${size.width} ${size.height}`}
+          onPointerDown={e => {
+            drag.current = { x: e.clientX, y: e.clientY, camera }
             moved.current = false
-            mapSvg.setPointerCapture(e.pointerId)
+            e.currentTarget.setPointerCapture(e.pointerId)
           }}
-          onPointerMove={(e) => {
-            const pointerStart = drag.current
-            if (!pointerStart) return
-            const ratio = 1 / zoomScale
-            if (Math.hypot(e.clientX - pointerStart.x, e.clientY - pointerStart.y) > 4) {
+          onPointerMove={e => {
+            const start = drag.current
+            if (!start) return
+            const dx = e.clientX - start.x
+            const dy = e.clientY - start.y
+            if (Math.hypot(dx, dy) > 4 || moved.current) {
               moved.current = true
-              setView({ scale: zoomScale, x: pointerStart.dx - (e.clientX - pointerStart.x) * ratio, y: pointerStart.dy - (e.clientY - pointerStart.y) * ratio })
+              setCustomCamera(panCamera(start.camera, dx, dy))
             }
           }}
-          onLostPointerCapture={() => (drag.current = null)}
-          onPointerUp={(e) => {
+          onLostPointerCapture={() => { drag.current = null }}
+          onPointerUp={e => {
             if (!moved.current) {
-              const item = document.elementFromPoint(e.clientX, e.clientY)
-              if (item && e.currentTarget.contains(item)) {
-                const id = item.getAttribute('data-face'),
-                  key = item.getAttribute('data-point')
-                if (id) select(id)
-                if (key && stationsByCoordinate.has(key)) open(findNearbyStations(key))
+              const hit = document.elementFromPoint(e.clientX, e.clientY)
+              if (hit && e.currentTarget.contains(hit)) {
+                const interactiveEl = hit.closest('[data-cluster],[data-point],[data-face]')
+                if (interactiveEl) {
+                  const clusterKeys = interactiveEl.getAttribute('data-cluster')
+                  const pointKey = interactiveEl.getAttribute('data-point')
+                  const faceId = interactiveEl.getAttribute('data-face')
+                  if (clusterKeys) {
+                    const members = clusterKeys.split('|').flatMap(key => stationsByKey.get(key)?.stations ?? [])
+                    if (members.length) open(members)
+                  } else if (pointKey) {
+                    const group = stationsByKey.get(pointKey)
+                    if (group) open(group.stations)
+                  } else if (faceId) {
+                    select(faceId)
+                  }
+                }
               }
             }
             drag.current = null
           }}
         >
-          <polygon
-            points={points(mineBoundary)}
-            fill="#deeee9"
-            fillOpacity=".68"
-            stroke="#447e79"
-            strokeWidth={1.8 / zoomScale}
-          />
-          {
-            Object.entries(workfaceBoundaries).map(([id, ring]) =>
-              workfacesWithInvalidBoundaries.includes(id) ? (
-                <polyline
-                  key={id}
-                  data-face={id}
-                  points={points(ring)}
-                  stroke={id === selectedWorkfaceCode ? '#a65410' : '#a88d61'}
-                  strokeDasharray={4 / zoomScale}
-                  fill="none"
-                  strokeWidth={1.5 / zoomScale}
-                >
-                  <title>{id} · 边界待核实</title>
-                </polyline>
-              ) : (
-                <polygon
-                  key={id}
-                  data-face={id}
-                  points={points(ring)}
-                  fill={id === selectedWorkfaceCode ? '#2879cc' : '#f9fcff'}
-                  stroke="#6591b5"
-                  strokeWidth={1.1 / zoomScale}
-                >
-                  <title>{id}</title>
-                </polygon>
-              ),
-            )}
-          {
-            Object.entries(waterloggedAreaBoundaries).map(([id, ring]) => (
+          {mineBoundary.length > 0 && (
+            <polygon
+              points={svgPoints(mineBoundary, project)}
+              fill={MAP_COLORS.mineFill}
+              stroke={MAP_COLORS.mineStroke}
+              strokeWidth={1.4}
+              strokeLinejoin="round"
+            />
+          )}
+          {layers.workfaces && Object.entries(workfaceBoundaries).map(([id, ring]) => {
+            if (id === selectedWorkfaceCode) return null
+            return workfacesWithInvalidBoundaries.includes(id) ? (
+              <polyline
+                key={id}
+                data-face={id}
+                points={svgPoints(ring, project)}
+                stroke={MAP_COLORS.invalidWorkfaceStroke}
+                strokeDasharray="4 3"
+                fill="none"
+                strokeWidth={1.3}
+              >
+                <title>{id} · 边界待核实</title>
+              </polyline>
+            ) : (
               <polygon
                 key={id}
-                points={points(ring)}
-                fill="#47bce1"
-                fillOpacity=".65"
-                stroke="#169dcb"
-                strokeWidth={1 / zoomScale}
-                pointerEvents="none"
+                data-face={id}
+                points={svgPoints(ring, project)}
+                fill={MAP_COLORS.workfaceFill}
+                fillOpacity={0.78}
+                stroke={MAP_COLORS.workfaceStroke}
+                strokeWidth={0.95}
+                strokeLinejoin="round"
               >
                 <title>{id}</title>
               </polygon>
-            ))}
-          <g data-map-layer="roadways" fill="none" stroke="#58717a" strokeOpacity=".5" strokeWidth={1 / zoomScale} pointerEvents="none">
-            {roadwayPolylines.map((line, index) => <polyline key={index} points={points(line)} />)}
-          </g>
-          {
-            boreholeMarkers.map(({ name, xy }, i) => (
-              <circle
+            )
+          })}
+          {layers.waterlogged && Object.entries(waterloggedAreaBoundaries).map(([id, ring]) => (
+            <polygon
+              key={id}
+              points={svgPoints(ring, project)}
+              fill={MAP_COLORS.waterloggedFill}
+              fillOpacity={0.75}
+              stroke={MAP_COLORS.waterloggedStroke}
+              strokeWidth={1}
+              strokeLinejoin="round"
+              pointerEvents="none"
+            >
+              <title>{id}</title>
+            </polygon>
+          ))}
+          {layers.roadways && (
+            <g
+              data-map-layer="roadways"
+              fill="none"
+              stroke={MAP_COLORS.roadwayStroke}
+              strokeOpacity={0.68}
+              strokeWidth={0.9}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              pointerEvents="none"
+            >
+              {roadwayPolylines.map((line, index) => <polyline key={index} points={svgPoints(line, project)} />)}
+            </g>
+          )}
+          {selectedWorkfaceBoundary?.length && (
+            workfacesWithInvalidBoundaries.includes(selectedWorkfaceCode) ? (
+              <g data-face={selectedWorkfaceCode}>
+                <polyline
+                  points={svgPoints(selectedWorkfaceBoundary, project)}
+                  fill="none"
+                  stroke="#fff"
+                  strokeWidth={4}
+                  strokeLinejoin="round"
+                />
+                <polyline
+                  points={svgPoints(selectedWorkfaceBoundary, project)}
+                  fill="none"
+                  stroke={MAP_COLORS.targetStroke}
+                  strokeDasharray="5 3"
+                  strokeWidth={2}
+                  strokeLinejoin="round"
+                />
+                <title>{selectedWorkfaceCode} · 边界待核实</title>
+              </g>
+            ) : (
+              <g data-face={selectedWorkfaceCode}>
+                <polygon
+                  points={svgPoints(selectedWorkfaceBoundary, project)}
+                  fill="none"
+                  stroke="#fff"
+                  strokeWidth={4.2}
+                  strokeLinejoin="round"
+                />
+                <polygon
+                  points={svgPoints(selectedWorkfaceBoundary, project)}
+                  fill={MAP_COLORS.targetFill}
+                  fillOpacity={0.72}
+                  stroke={MAP_COLORS.targetStroke}
+                  strokeWidth={2.1}
+                  strokeLinejoin="round"
+                />
+                <title>{selectedWorkfaceCode}</title>
+              </g>
+            )
+          )}
+          {layers.boreholes && boreholeMarkers.map(({ name, xy }, i) => {
+            const [px, py] = project(xy)
+            if (!inViewport([px, py], size.width, size.height, -8)) return null
+            return (
+              <path
                 key={i}
-                cx={project(xy)[0]}
-                cy={project(xy)[1]}
-                r={3.5 / zoomScale}
-                fill="#99703c"
-                stroke="white"
-                strokeWidth={1 / zoomScale}
+                d={diamondPath(px, py, 3.8)}
+                fill={MAP_COLORS.boreholeFill}
+                stroke="#fff"
+                strokeWidth={0.9}
               >
                 <title>{name}</title>
-              </circle>
-            ))}
-          {
-            [...stationsByCoordinate].map(([key, g]) => (
+              </path>
+            )
+          })}
+          {clusters.map(cluster => {
+            const [cx, cy] = cluster.screen
+            const titleText = cluster.stations.map(s => s.name).join(' / ')
+            if (cluster.groups.length > 1) {
+              const keys = cluster.groups.map(group => group.key).join('|')
+              const stroke = cluster.hasBound ? MAP_COLORS.boundStationFill : MAP_COLORS.unboundStationStroke
+              return (
+                <g
+                  key={keys}
+                  data-cluster={keys}
+                  data-station-count={cluster.stations.length}
+                  data-group-count={cluster.groups.length}
+                >
+                  <circle cx={roundCoord(cx)} cy={roundCoord(cy)} r={7.5} fill="#fff" stroke={stroke} strokeWidth={1.35} />
+                  <text
+                    x={roundCoord(cx)}
+                    y={roundCoord(cy + 3.2)}
+                    fontSize={9.5}
+                    fontWeight={650}
+                    fill={stroke}
+                    textAnchor="middle"
+                  >
+                    {cluster.stations.length}
+                  </text>
+                  <title>{titleText}</title>
+                </g>
+              )
+            }
+            const group = cluster.groups[0]
+            return (
               <circle
-                key={key}
-                data-point={key}
-                cx={project(g[0].xy!)[0]}
-                cy={project(g[0].xy!)[1]}
-                r={6 / zoomScale}
-                stroke="#fff"
-                strokeWidth={2 / zoomScale}
-                fill="#046d6c"
+                key={group.key}
+                data-point={group.key}
+                data-station-count={group.stations.length}
+                cx={roundCoord(cx)}
+                cy={roundCoord(cy)}
+                r={group.hasBound ? 3.8 : 3.3}
+                fill={group.hasBound ? MAP_COLORS.boundStationFill : '#fff'}
+                stroke={group.hasBound ? '#fff' : MAP_COLORS.unboundStationStroke}
+                strokeWidth={group.hasBound ? 1.1 : 1.4}
               >
-                <title>{g.map((p) => p.name).join(' / ')}</title>
+                <title>{titleText}</title>
               </circle>
-            ))}
+            )
+          })}
+          {placedLabels.map((label, index) => <SvgLabel key={`${label.text}-${index}`} label={label} />)}
+          <SvgCartography camera={camera} height={size.height} />
         </svg>
-        <div className="north">↑ 北</div>
-        <div className="zoom">
-          <button aria-label="放大" onClick={() => zoom(1.6)}>＋</button>
-          <button aria-label="缩小" onClick={() => zoom(1 / 1.6)}>−</button>
-          <button onClick={() => setView({ scale: 1, x: 0, y: 0 })}>全图</button>
+        <div className="mapCommand">
+          <button aria-pressed={showLabels} onClick={() => setShowLabels(prev => !prev)}>标注</button>
+          <button
+            title={northUp ? '恢复版面适配方向' : '切换为正北方向'}
+            onClick={() => { setNorthUp(prev => !prev); setCustomCamera(null) }}
+          >
+            {northUp ? '版面适配' : '正北'}
+          </button>
+          <button onClick={() => { setViewMode('full'); setCustomCamera(null) }}>全图</button>
+          <button aria-label="放大" onClick={() => zoomBy(1.45)}>＋</button>
+          <button aria-label="缩小" onClick={() => zoomBy(1 / 1.45)}>−</button>
         </div>
-        <MapScale pixelsPerMeter={factor * zoomScale} />
       </div>
-      <div className="legend">{labels.map(([color, label]) =>
-        <span key={label}><i style={{ backgroundColor: color }} />{label}</span>)}</div>
+      <div className="legend">
+        {legendItems.map(item => item.toggleable ? (
+          <button
+            key={item.key}
+            type="button"
+            className="legendToggle"
+            aria-pressed={layers[item.key as MineLayerKey]}
+            onClick={() => toggleLayer(item.key as MineLayerKey)}
+          >
+            <MapLegendKey color={item.color} shape={item.shape} />
+            {item.label}
+          </button>
+        ) : (
+          <span key={item.key}>
+            <MapLegendKey color={item.color} shape={item.shape} />
+            {item.label}
+          </span>
+        ))}
+      </div>
     </section>
   )
 }
 
 // 聊天、页面和离线报告共用静态分区图绘制。
 
-function ringPath(points: XY[], project: (point: XY) => XY) {
+function ringPath(points: readonly XY[], project: (point: XY) => XY) {
   const path = new Path2D()
   if (points.length) {
     path.moveTo(...project(points[0]))
-    for (const point of points.slice(1)) path.lineTo(...project(point))
+    for (let i = 1; i < points.length; i++) path.lineTo(...project(points[i]))
     path.closePath()
   }
   return path
 }
 
-const MAP_GRADE_COLORS = ['#139B48', '#58BA48', '#F9DA49', '#F26722', '#ED1F24'] as const
-const neutral = '#e9edf1'
+function createUnclassifiedPattern(ctx: CanvasRenderingContext2D, ratio: number): CanvasPattern | string {
+  const size = 6
+  const tile = document.createElement('canvas')
+  tile.width = Math.max(size, Math.round(size * ratio))
+  tile.height = Math.max(size, Math.round(size * ratio))
+  const pctx = tile.getContext('2d')
+  if (!pctx) return MAP_COLORS.unclassifiedFill
+  pctx.scale(tile.width / size, tile.height / size)
+  pctx.fillStyle = MAP_COLORS.unclassifiedFill
+  pctx.fillRect(0, 0, size, size)
+  pctx.strokeStyle = MAP_COLORS.unclassifiedHatch
+  pctx.lineWidth = 0.75
+  pctx.beginPath()
+  pctx.moveTo(-1, 1)
+  pctx.lineTo(1, -1)
+  pctx.moveTo(0, size)
+  pctx.lineTo(size, 0)
+  pctx.moveTo(size - 1, size + 1)
+  pctx.lineTo(size + 1, size - 1)
+  pctx.stroke()
+  const pattern = ctx.createPattern(tile, 'repeat')
+  if (!pattern) return MAP_COLORS.unclassifiedFill
+  if (typeof DOMMatrix !== 'undefined' && typeof pattern.setTransform === 'function') {
+    pattern.setTransform(new DOMMatrix().scale(size / tile.width, size / tile.height))
+  }
+  return pattern
+}
 
-type MapCamera = { center: XY; scale: number }
+type RoofMapRenderOptions = {
+  interactive?: boolean
+  showLabels?: boolean
+  northUp?: boolean
+  pixelRatio?: number
+}
 
-function roofMapCamera(data: RoofMapsDto, target: 'face' | 'mine', width: number, height: number): MapCamera {
-  const extent = target === 'face' ? data.faceBoundary : data.mineBoundary
-  const points = extent.length ? extent : data.faceBoundary
-  const xs = points.map(p => p[0]), ys = points.map(p => p[1])
-  const xmin = Math.min(...xs), xmax = Math.max(...xs), ymin = Math.min(...ys), ymax = Math.max(...ys)
-  return {
-    center: [(xmin + xmax) / 2, (ymin + ymax) / 2],
-    scale: Math.min((width - 32) / Math.max(xmax - xmin, 1), (height - 50) / Math.max(ymax - ymin, 1)),
+function roofMapCamera(
+  data: RoofMapsDto,
+  kind: RoofMapDto['kind'],
+  target: 'face' | 'full',
+  width: number,
+  height: number,
+  northUp = false,
+  interactive = false,
+): MapCamera {
+  if (target === 'face') {
+    const extent = data.faceBoundary.length ? data.faceBoundary : data.mineBoundary
+    const rotation = adaptiveRotation(extent, width, height, northUp, false)
+    return fitMapCamera(extent, width, height, rotation, 1.38, interactive)
+  }
+  if (kind === 'richness') {
+    const extent = [...data.mineBoundary, ...data.samples.map(sample => sample.point)]
+    const axisPoints = data.mineBoundary.length ? data.mineBoundary : extent
+    const rotation = adaptiveRotation(axisPoints, width, height, northUp, true)
+    return fitMapCamera(extent.length ? extent : data.faceBoundary, width, height, rotation, 1.04, interactive)
+  }
+  const roadPoints = data.roadwayPolylines.flat()
+  const extent = roadPoints.length ? [...roadPoints, ...data.faceBoundary] : (data.mineBoundary.length ? data.mineBoundary : data.faceBoundary)
+  const axisPoints = data.mineBoundary.length ? data.mineBoundary : extent
+  const rotation = adaptiveRotation(axisPoints, width, height, northUp, true)
+  return fitMapCamera(extent, width, height, rotation, 1.05, interactive)
+}
+
+function coveredEastingsPolygon(data: RoofMapsDto, map: RoofMapDto): XY[] | null {
+  if (!map.coveredEastings) return null
+  const [minEasting, maxEasting] = map.coveredEastings
+  const ys: number[] = [
+    ...data.faceBoundary.map(p => p[1]),
+    map.grid.origin[1],
+    map.grid.origin[1] + map.grid.rows * map.grid.step[1],
+  ]
+  const minY = Math.min(...ys)
+  const maxY = Math.max(...ys)
+  const padY = Math.max(maxY - minY, 1000) * 2
+  return [
+    [minEasting, minY - padY],
+    [maxEasting, minY - padY],
+    [maxEasting, maxY + padY],
+    [minEasting, maxY + padY],
+  ]
+}
+
+function drawCanvasRoundedRect(ctx: CanvasRenderingContext2D, { x, y, w, h }: Rect, radius: number) {
+  const path = new Path2D()
+  path.moveTo(x + radius, y)
+  path.lineTo(x + w - radius, y)
+  path.quadraticCurveTo(x + w, y, x + w, y + radius)
+  path.lineTo(x + w, y + h - radius)
+  path.quadraticCurveTo(x + w, y + h, x + w - radius, y + h)
+  path.lineTo(x + radius, y + h)
+  path.quadraticCurveTo(x, y + h, x, y + h - radius)
+  path.lineTo(x, y + radius)
+  path.quadraticCurveTo(x, y, x + radius, y)
+  path.closePath()
+  return path
+}
+
+function drawCanvasLabel(ctx: CanvasRenderingContext2D, label: PlacedLabel) {
+  const { anchor, box, leaderEnd, text, target } = label
+  const leader = new Path2D()
+  leader.moveTo(anchor[0], anchor[1])
+  leader.lineTo(leaderEnd[0], leaderEnd[1])
+  ctx.strokeStyle = target ? MAP_COLORS.targetStroke : MAP_COLORS.labelLeader
+  ctx.lineWidth = target ? 1.2 : 0.8
+  ctx.stroke(leader)
+
+  const pill = drawCanvasRoundedRect(ctx, box, 3)
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.95)'
+  ctx.fill(pill)
+  ctx.strokeStyle = target ? MAP_COLORS.targetLabelBorder : MAP_COLORS.labelBorder
+  ctx.lineWidth = 0.85
+  ctx.stroke(pill)
+
+  ctx.font = target ? '650 12px "Microsoft YaHei", "PingFang SC", sans-serif' : '500 10.5px "Microsoft YaHei", "PingFang SC", sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillStyle = target ? MAP_COLORS.targetStroke : MAP_COLORS.labelInk
+  ctx.fillText(text, box.x + box.w / 2, box.y + box.h / 2 + 0.5)
+}
+
+function drawCanvasCartography(ctx: CanvasRenderingContext2D, camera: MapCamera, height: number) {
+  const compass = compassGeometry(camera.rotation)
+  const cos = Math.cos(camera.rotation)
+  const sin = Math.sin(camera.rotation)
+  const rot = (x: number, y: number): XY => [
+    compass.cx + x * cos - y * sin,
+    compass.cy + x * sin + y * cos,
+  ]
+  const fullArrow = new Path2D()
+  fullArrow.moveTo(...rot(0, -15))
+  fullArrow.lineTo(...rot(5.5, 7))
+  fullArrow.lineTo(...rot(0, 3.5))
+  fullArrow.lineTo(...rot(-5.5, 7))
+  fullArrow.closePath()
+  ctx.fillStyle = MAP_COLORS.compassPrimary
+  ctx.fill(fullArrow)
+  ctx.strokeStyle = '#fff'
+  ctx.lineWidth = 0.6
+  ctx.stroke(fullArrow)
+
+  const leftHalf = new Path2D()
+  leftHalf.moveTo(...rot(0, -15))
+  leftHalf.lineTo(...rot(0, 3.5))
+  leftHalf.lineTo(...rot(-5.5, 7))
+  leftHalf.closePath()
+  ctx.fillStyle = MAP_COLORS.compassSecondary
+  ctx.fill(leftHalf)
+
+  ctx.font = '650 11px "Microsoft YaHei", "PingFang SC", sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.lineJoin = 'round'
+  ctx.strokeStyle = '#fff'
+  ctx.lineWidth = 2.5
+  ctx.strokeText('北', compass.labelX, compass.labelY)
+  ctx.fillStyle = MAP_COLORS.compassPrimary
+  ctx.fillText('北', compass.labelX, compass.labelY)
+
+  const bar = scaleBar(camera.scale)
+  if (bar.width > 0) {
+    const x = 16
+    const y = height - 13
+    const backdrop = drawCanvasRoundedRect(ctx, { x: x - 5, y: y - 20, w: bar.width + 10, h: 24 }, 2)
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)'
+    ctx.fill(backdrop)
+
+    ctx.beginPath()
+    ctx.moveTo(x, y - 5)
+    ctx.lineTo(x, y)
+    ctx.lineTo(x + bar.width, y)
+    ctx.lineTo(x + bar.width, y - 5)
+    ctx.strokeStyle = MAP_COLORS.scaleInk
+    ctx.lineWidth = 1.3
+    ctx.stroke()
+
+    ctx.font = '500 11px "Microsoft YaHei", "PingFang SC", sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'alphabetic'
+    ctx.fillStyle = MAP_COLORS.scaleInk
+    ctx.fillText(bar.label, x + bar.width / 2, y - 6)
   }
 }
 
-function scaleBar(pixelsPerMeter: number) {
-  const targetMeters = 76 / pixelsPerMeter
-  const base = 10 ** Math.floor(Math.log10(targetMeters))
-  const meters = [1, 2, 5].map(value => value * base).findLast(value => value <= targetMeters) ?? base
-  return { width: meters * pixelsPerMeter, label: meters >= 1000 ? meters / 1000 + ' km' : meters + ' m' }
-}
-
-function MapScale({ pixelsPerMeter }: { pixelsPerMeter: number }) {
-  const scale = scaleBar(pixelsPerMeter)
-  return <div className="scaleBar"><span>{scale.label}</span><i style={{ width: scale.width }} /></div>
-}
-
 export function renderStaticAssessmentMap(
-  canvas: HTMLCanvasElement, width: number, data: RoofMapsDto, map: RoofMapDto,
-  height = Math.round(width * 0.8), camera?: MapCamera,
+  canvas: HTMLCanvasElement,
+  width: number,
+  data: RoofMapsDto,
+  map: RoofMapDto,
+  height = Math.round(width * STATIC_MAP_ASPECT_RATIO),
+  camera?: MapCamera,
+  options: RoofMapRenderOptions = {},
 ) {
   const ctx = canvas.getContext('2d')
   if (!ctx || width <= 32 || height <= 50) return
-  const ratio = window.devicePixelRatio || 1
+  const interactive = options.interactive ?? false
+  const showLabels = options.showLabels ?? true
+  const northUp = options.northUp ?? false
+  const ratio = options.pixelRatio ?? (window.devicePixelRatio || 1)
+
   canvas.width = Math.round(width * ratio)
   canvas.height = Math.round(height * ratio)
   const sx = canvas.width / width
   const sy = canvas.height / height
   ctx.setTransform(sx, 0, 0, sy, 0, 0)
-  ctx.fillStyle = '#fff'
+  ctx.fillStyle = MAP_COLORS.background
   ctx.fillRect(0, 0, width, height)
 
-  const overview = map.kind === 'richness'
-  const { center, scale } = camera ?? roofMapCamera(data, overview ? 'mine' : 'face', width, height)
-  if (!Number.isFinite(scale) || scale <= 0) return
-  const project = ([x, y]: XY): XY => [
-    width / 2 + (x - center[0]) * scale,
-    height / 2 - (y - center[1]) * scale,
-  ]
-  const mine = overview ? ringPath(data.mineBoundary, project) : null
-  const face = ringPath(data.faceBoundary, project)
-  const scope = mine ?? face
-  ctx.fillStyle = neutral
-  ctx.fill(scope)
+  const isRichness = map.kind === 'richness'
+  const activeCamera = camera ?? roofMapCamera(
+    data,
+    map.kind,
+    isRichness ? 'full' : 'face',
+    width,
+    height,
+    northUp,
+    interactive,
+  )
+  if (!Number.isFinite(activeCamera.scale) || activeCamera.scale <= 0) return
+
+  const project = createProjector(activeCamera, width, height, interactive)
+  const minePath = isRichness ? ringPath(data.mineBoundary, project) : null
+  const facePath = ringPath(data.faceBoundary, project)
+  const scopePath = minePath ?? facePath
+
+  // 有效计算范围先铺未参与分级斜线底纹，再按同一空间变换裁剪并着色分级网格。
+  ctx.fillStyle = createUnclassifiedPattern(ctx, ratio)
+  ctx.fill(scopePath)
+
   ctx.save()
-  ctx.clip(scope)
-  if (map.coveredEastings) {
-    const [left, right] = map.coveredEastings
-    ctx.beginPath()
-    ctx.rect(project([left, 0])[0], 0, (right - left) * scale, height)
-    ctx.clip()
+  ctx.clip(scopePath)
+  const coverRing = coveredEastingsPolygon(data, map)
+  if (coverRing) {
+    ctx.clip(ringPath(coverRing, project))
   }
+
   const zones = MAP_GRADE_COLORS.map(() => new Path2D())
-  const { origin, step, columns } = map.grid
-  for (const [index, level] of map.grades.entries()) {
-    if (!level) continue
-    const x = origin[0] + (index % columns) * step[0]
-    const y = origin[1] + Math.floor(index / columns) * step[1]
-    const [px, py] = project([x, y + step[1]])
-    zones[level - 1].rect(px, py, step[0] * scale, step[1] * scale)
+  const { origin, step, columns, rows } = map.grid
+  for (let r = 0; r < rows; r++) {
+    let c = 0
+    while (c < columns) {
+      const level = map.grades[r * columns + c]
+      if (!level) {
+        c++
+        continue
+      }
+      let end = c + 1
+      while (end < columns && map.grades[r * columns + end] === level) end++
+      const x0 = origin[0] + c * step[0]
+      const x1 = origin[0] + end * step[0]
+      const y0 = origin[1] + r * step[1]
+      const y1 = y0 + step[1]
+      const path = zones[level - 1]
+      path.moveTo(...project([x0, y0]))
+      path.lineTo(...project([x1, y0]))
+      path.lineTo(...project([x1, y1]))
+      path.lineTo(...project([x0, y1]))
+      path.closePath()
+      c = end
+    }
   }
-  zones.forEach((path, i) => {
+  ctx.lineJoin = 'miter'
+  for (let i = 0; i < zones.length; i++) {
     ctx.fillStyle = MAP_GRADE_COLORS[i]
-    ctx.fill(path)
-  })
+    ctx.fill(zones[i])
+    // 旋转网格间以极细同色描边消除亚像素抗锯齿缝隙，受外层裁剪约束不越界。
+    ctx.strokeStyle = MAP_GRADE_COLORS[i]
+    ctx.lineWidth = 0.4
+    ctx.stroke(zones[i])
+  }
   ctx.restore()
+
   // 每条巷道独立起笔。着色裁剪已结束，巷道范围不参与分区计算。
   ctx.beginPath()
   for (const line of data.roadwayPolylines) {
-    const [first, ...rest] = line
-    ctx.moveTo(...project(first))
-    for (const point of rest) ctx.lineTo(...project(point))
+    if (!line.length) continue
+    ctx.moveTo(...project(line[0]))
+    for (let i = 1; i < line.length; i++) ctx.lineTo(...project(line[i]))
   }
-  ctx.strokeStyle = 'rgba(45, 61, 68, .44)'
-  ctx.lineWidth = 0.75
-  ctx.stroke()
-  if (mine) {
-    ctx.strokeStyle = '#344353'
-    ctx.lineWidth = 1.25
-    ctx.stroke(mine)
-  }
-  ctx.font = 'bold 12px sans-serif'
+  ctx.strokeStyle = isRichness ? 'rgba(67, 89, 103, 0.52)' : 'rgba(97, 119, 134, 0.72)'
+  ctx.lineWidth = isRichness ? 0.7 : 0.9
+  ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
-  ctx.lineWidth = 4
+  ctx.stroke()
+
+  if (minePath) {
+    ctx.strokeStyle = MAP_COLORS.mineStroke
+    ctx.lineWidth = 1.4
+    ctx.lineJoin = 'round'
+    ctx.stroke(minePath)
+  }
+
+  // 目标工作面仅用白色衬边加深蓝色轮廓突出，不覆盖内部实际分区颜色。
+  ctx.lineJoin = 'round'
+  ctx.lineWidth = 4.2
   ctx.strokeStyle = '#fff'
-  ctx.stroke(face)
-  ctx.lineWidth = 1.8
-  ctx.strokeStyle = '#8f1221'
-  ctx.stroke(face)
-  // 标注放在裁剪区域外绘制，避免井田边缘的孔号被切断。
-  const faceTop = data.faceBoundary.reduce((northmost, point) => point[1] > northmost[1] ? point : northmost)
-  const [x, y] = project(faceTop)
-  const labelWidth = ctx.measureText(data.workface).width
-  const labelX = x - labelWidth / 2
-  const labelY = y - 8
-  if (mine) {
-    ctx.font = '11px sans-serif'
-    for (const { id, point } of data.samples) {
-      const [px, py] = project(point)
-      if (!ctx.isPointInPath(mine, px * sx, py * sy)) continue
-      ctx.beginPath()
-      ctx.arc(px, py, 2.5, 0, Math.PI * 2)
-      ctx.fillStyle = '#142d40'
-      ctx.fill()
+  ctx.stroke(facePath)
+  ctx.lineWidth = 2.0
+  ctx.strokeStyle = MAP_COLORS.targetStroke
+  ctx.stroke(facePath)
+
+  const visibleSamples = isRichness
+    ? data.samples.map(sample => ({ id: sample.id, screen: project(sample.point) }))
+      .filter(({ screen }) => inViewport(screen, width, height))
+    : []
+
+  if (isRichness) {
+    for (const { screen: [px, py] } of visibleSamples) {
+      const diamond = new Path2D()
+      diamond.moveTo(px, py - 4)
+      diamond.lineTo(px + 4, py)
+      diamond.lineTo(px, py + 4)
+      diamond.lineTo(px - 4, py)
+      diamond.closePath()
+      ctx.fillStyle = MAP_COLORS.boreholeFill
+      ctx.fill(diamond)
       ctx.strokeStyle = '#fff'
-      ctx.lineWidth = 2
-      ctx.strokeText(id, px + 4, py - 4)
-      ctx.fillText(id, px + 4, py - 4)
+      ctx.lineWidth = 0.95
+      ctx.stroke(diamond)
     }
   }
-  ctx.font = 'bold 12px sans-serif'
-  ctx.lineWidth = 3
-  ctx.strokeStyle = '#fff'
-  ctx.strokeText(data.workface, labelX, labelY)
-  ctx.fillStyle = '#801521'
-  ctx.fillText(data.workface, labelX, labelY)
-  ctx.fillStyle = '#344353'
-  ctx.fillText('↑ 北', 8, 16)
-  const bar = scaleBar(scale)
-  ctx.strokeStyle = ctx.fillStyle
-  ctx.lineWidth = 1
-  ctx.beginPath()
-  ctx.moveTo(10, height - 13)
-  ctx.lineTo(10, height - 8)
-  ctx.lineTo(10 + bar.width, height - 8)
-  ctx.lineTo(10 + bar.width, height - 13)
-  ctx.stroke()
-  ctx.fillText(bar.label, 10, height - 16)
+
+  const placeLabel = createLabelPlacer(width, height, interactive, visibleSamples.map(s => s.screen))
+  const labelsToDraw: PlacedLabel[] = []
+
+  ctx.font = '650 12px "Microsoft YaHei", "PingFang SC", sans-serif'
+  const faceLabel = placeLabel(project(averagePoint(data.faceBoundary)), data.workface, {
+    target: true,
+    force: true,
+    measureWidth: text => ctx.measureText(text).width,
+  })
+  if (faceLabel) labelsToDraw.push(faceLabel)
+
+  if (isRichness && showLabels) {
+    ctx.font = '500 10.5px "Microsoft YaHei", "PingFang SC", sans-serif'
+    for (const { id, screen } of visibleSamples) {
+      const label = placeLabel(screen, id, { measureWidth: text => ctx.measureText(text).width })
+      if (label) labelsToDraw.push(label)
+    }
+  }
+
+  for (const label of labelsToDraw) drawCanvasLabel(ctx, label)
+  drawCanvasCartography(ctx, activeCamera, height)
+}
+
+function staticMapLegend(map: RoofMapDto): { label: string; color: string; shape: LegendShape }[] {
+  return [
+    ...map.levels.map((label, index) => ({ label, color: MAP_GRADE_COLORS[index], shape: 'area' as const })),
+    { label: '未参与分级', color: MAP_COLORS.unclassifiedFill, shape: 'hatch' },
+    { label: '巷道', color: MAP_COLORS.roadwayStroke, shape: 'line' },
+    { label: '目标工作面', color: MAP_COLORS.targetStroke, shape: 'boundary' },
+    ...(map.kind === 'richness' ? [{ label: '钻孔', color: MAP_COLORS.boreholeFill, shape: 'diamond' as const }] : []),
+  ]
 }
 
 export function RoofMapCanvas({ data, map, interactive = false }: { data: RoofMapsDto; map: RoofMapDto; interactive?: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const [size, setSize] = useState({ width: 0, height: 0 })
-  const [camera, setCamera] = useState<MapCamera>()
+  const [viewMode, setViewMode] = useState<'face' | 'full'>(map.kind === 'richness' ? 'full' : 'face')
+  const [northUp, setNorthUp] = useState(false)
+  const [showLabels, setShowLabels] = useState(true)
+  const [customCamera, setCustomCamera] = useState<MapCamera | null>(null)
   const drag = useRef<{ pointer: XY; camera: MapCamera }>()
+
   useEffect(() => {
     const element = canvas.current?.parentElement
     if (!element) return
-    const observer = new ResizeObserver(([{ contentRect }]) => setSize({ width: contentRect.width, height: contentRect.height }))
+    const observer = new ResizeObserver(([{ contentRect }]) => {
+      if (contentRect.width > 0 && contentRect.height > 0) {
+        setSize({ width: Math.round(contentRect.width), height: Math.round(contentRect.height) })
+      }
+    })
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
+
   const { width, height } = size
-  const fitted = (target: 'face' | 'mine') => roofMapCamera(data, target, width, height)
-  const view = camera ?? fitted(map.kind === 'richness' ? 'mine' : 'face')
+  const fitted = (target: 'face' | 'full', forceNorth = northUp) =>
+    roofMapCamera(data, map.kind, target, width, height, forceNorth, interactive)
+  const defaultTarget = map.kind === 'richness' ? 'full' : 'face'
+  const activeCamera = interactive
+    ? (customCamera ?? fitted(viewMode))
+    : roofMapCamera(data, map.kind, defaultTarget, width, height, false, false)
+
+  const minScale = width > 32 && height > 50 ? fitted('full').scale * 0.45 : 0.001
+  const maxScale = width > 32 && height > 50 ? Math.max(fitted('face').scale * 16, fitted('full').scale * 40) : 100
+
+  const interactionRef = useRef({ camera: activeCamera, minScale, maxScale, width, height })
+  interactionRef.current = { camera: activeCamera, minScale, maxScale, width, height }
+
   useEffect(() => {
-    if (canvas.current) renderStaticAssessmentMap(canvas.current, width, data, map, height, view)
-  }, [data, map, width, height, view.center[0], view.center[1], view.scale])
-  const zoom = (factor: number) => {
-    const min = fitted('mine').scale / 2
-    const max = fitted('face').scale * 20
-    setCamera({ ...view, scale: Math.max(min, Math.min(max, view.scale * factor)) })
-  }
+    if (!interactive) return
+    const element = canvas.current
+    if (!element) return
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault()
+      const rect = element.getBoundingClientRect()
+      const { camera: current, minScale: minS, maxScale: maxS, width: w, height: h } = interactionRef.current
+      const factor = event.deltaY < 0 ? 1.25 : 1 / 1.25
+      setCustomCamera(zoomCamera(current, factor, minS, maxS, {
+        screen: [event.clientX - rect.left, event.clientY - rect.top],
+        width: w,
+        height: h,
+        interactive: true,
+      }))
+    }
+    element.addEventListener('wheel', onWheel, { passive: false })
+    return () => element.removeEventListener('wheel', onWheel)
+  }, [interactive])
+
+  useEffect(() => {
+    if (canvas.current && width > 32 && height > 50) {
+      renderStaticAssessmentMap(canvas.current, width, data, map, height, activeCamera, {
+        interactive,
+        showLabels: interactive ? showLabels : true,
+        northUp: interactive ? northUp : false,
+      })
+    }
+  }, [
+    data,
+    map,
+    width,
+    height,
+    interactive,
+    showLabels,
+    northUp,
+    activeCamera.center[0],
+    activeCamera.center[1],
+    activeCamera.scale,
+    activeCamera.rotation,
+  ])
+
+  const zoom = (factor: number) => setCustomCamera(zoomCamera(activeCamera, factor, minScale, maxScale))
+  const legend = staticMapLegend(map)
+
   return <figure className={interactive ? 'roofFigure interactive' : 'roofFigure'}>
     {!interactive && <figcaption>{map.title}</figcaption>}
     <div className="roofViewport">
-      <canvas ref={canvas} data-roof-map={map.kind} role="img" aria-label={data.workface + ' · ' + map.title}
+      <canvas
+        ref={canvas}
+        data-roof-map={map.kind}
+        role="img"
+        aria-label={data.workface + ' · ' + map.title}
         onPointerDown={interactive ? e => {
-          drag.current = { pointer: [e.clientX, e.clientY], camera: view }
+          drag.current = { pointer: [e.clientX, e.clientY], camera: activeCamera }
           e.currentTarget.setPointerCapture(e.pointerId)
         } : undefined}
         onPointerMove={interactive ? e => {
           const start = drag.current
           if (!start) return
-          const { center, scale } = start.camera
-          setCamera({ center: [center[0] - (e.clientX - start.pointer[0]) / scale,
-            center[1] + (e.clientY - start.pointer[1]) / scale], scale })
+          setCustomCamera(panCamera(start.camera, e.clientX - start.pointer[0], e.clientY - start.pointer[1]))
         } : undefined}
-        onLostPointerCapture={() => { drag.current = undefined }} />
-      {interactive && <div className="zoom">
-        <button onClick={() => setCamera(fitted('face'))}>定位工作面</button>
-        <button onClick={() => setCamera(fitted('mine'))}>全图</button>
-        <button aria-label="放大" onClick={() => zoom(1.5)}>＋</button>
-        <button aria-label="缩小" onClick={() => zoom(1 / 1.5)}>−</button>
+        onLostPointerCapture={() => { drag.current = undefined }}
+      />
+      {interactive && <div className="mapCommand">
+        {map.kind === 'richness' && (
+          <button aria-pressed={showLabels} onClick={() => setShowLabels(prev => !prev)}>标注</button>
+        )}
+        <button
+          title={northUp ? '恢复版面适配方向' : '切换为正北方向'}
+          onClick={() => { setNorthUp(prev => !prev); setCustomCamera(null) }}
+        >
+          {northUp ? '版面适配' : '正北'}
+        </button>
+        <button onClick={() => { setViewMode('face'); setCustomCamera(null) }}>定位工作面</button>
+        <button onClick={() => { setViewMode('full'); setCustomCamera(null) }}>全图</button>
+        <button aria-label="放大" onClick={() => zoom(1.45)}>＋</button>
+        <button aria-label="缩小" onClick={() => zoom(1 / 1.45)}>−</button>
       </div>}
     </div>
-    <div className="legend">{[...map.levels, '未参与分级', '巷道', '目标工作面'].map((name, i) =>
-      <span key={name}><i style={{ backgroundColor: [...MAP_GRADE_COLORS, neutral, '#697579', '#8f1221'][i] }} />{name}</span>
-    )}</div>
+    <div className="legend">
+      {legend.map(item => (
+        <span key={item.label}>
+          <MapLegendKey color={item.color} shape={item.shape} />
+          {item.label}
+        </span>
+      ))}
+    </div>
   </figure>
 }
 

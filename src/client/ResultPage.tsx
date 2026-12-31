@@ -459,7 +459,7 @@ function renderOfflineReportHtml(article: HTMLElement, snapshot: AssessmentPageS
     const map = maps?.maps.find(item => item.kind === element.dataset.roofMap)
     if (!maps || !map) throw Error('报告图件未就绪')
     const canvas = document.createElement('canvas')
-    renderStaticAssessmentMap(canvas, 950, maps, map)
+    renderStaticAssessmentMap(canvas, 960, maps, map, 540, undefined, { pixelRatio: 2 })
     const image = new Image()
     image.src = canvas.toDataURL('image/png')
     image.alt = map.title
